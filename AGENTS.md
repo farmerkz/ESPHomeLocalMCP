@@ -1,96 +1,105 @@
-# AGENTS.md — Инструкции для AI-агентов (ESPHome Local MCP Server)
+# AGENTS.md — AI Agent Instructions (ESPHome Local MCP Server)
 
-Единое руководство по архитектуре проекта **ESPHome Local MCP Server**, особенностям протокола ESPHome Device Builder WebSocket API и критическим правилам разработки.
-
----
-
-## 1. Обзор проекта и связанная документация
-
-**ESPHome Local MCP Server** — локальный MCP-сервер (Model Context Protocol) на Python (`FastMCP`, транспорт `stdio`), предоставляющий AI-агентам 29 специализированных инструментов, 4 контекстных ресурса и 3 интерактивных промпта для управления полным жизненным циклом устройств ESPHome через WebSocket API.
-
-- **Общее описание и установка**: [README.md](README.md)
-- **Полный справочник всех 29 инструментов, ресурсов и сценариев**: [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md)
-- **Руководство по подключению в IDE (Antigravity, Cursor, Copilot и др.)**: [docs/USER_INTEGRATION_GUIDE.md](docs/USER_INTEGRATION_GUIDE.md)
-- **Журнал изменений и версия**: [CHANGELOG.md](CHANGELOG.md), [\_\_version\_\_.py](__version__.py)
-- **Официальная спецификация ESPHome Device Builder API**: `https://github.com/esphome/device-builder/blob/main/docs/API.md`
-- **Целевой репозиторий конфигураций ESPHome**: `/Users/andreyzolotnitskiy/Documents/github/esphome`
+Unified reference for **ESPHome Local MCP Server** architecture, ESPHome Device Builder WebSocket API specifics, and critical development rules.
 
 ---
 
-## 2. Архитектура сервера и технологический стек
+## 1. Project Overview & Related Documentation
 
-- **Основной модуль**: [server.py](server.py)
-- **Транспорт MCP**: `stdio` (стандартный ввод-вывод JSON-RPC).
-- **Фреймворк и стек**: Python 3.11+ (виртуальное окружение `.venv/`), `mcp.server.fastmcp.FastMCP`, `websockets`, `tomllib` / `tomli`.
-- **Подключение к ESPHome Daemon**: WebSocket `ws://<host>:<port>/ws` или `wss://<host>:<port>/ws` (при `ssl = true` или портах 443/8443).
-- **Конфигурация окружения**: считывается из `.env` в формате TOML (`host`, `port`, `ssl`) с автоматическим fallback на `localhost:6052`.
-- **Логирование**: строго в `sys.stderr` (`stdout` зарезервирован под JSON-RPC протокол MCP).
+**ESPHome Local MCP Server** is a local Python MCP (Model Context Protocol) server (`FastMCP`, `stdio` transport) providing AI agents with 29 specialized tools, 4 contextual resources, and 3 interactive prompts to manage the full ESPHome device lifecycle via WebSocket API.
+
+- **Overview & Installation**: [README.md](README.md)
+- **Complete Reference (29 tools, resources & workflows)**: [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md)
+- **IDE Integration Guide (Antigravity, Cursor, Copilot, etc.)**: [docs/USER_INTEGRATION_GUIDE.md](docs/USER_INTEGRATION_GUIDE.md)
+- **Changelog & Version**: [CHANGELOG.md](CHANGELOG.md), [\_\_version\_\_.py](__version__.py)
+- **Official ESPHome Device Builder API Spec**: `https://github.com/esphome/device-builder/blob/main/docs/API.md`
+- **Target ESPHome Config Repository**: `/Users/andreyzolotnitskiy/Documents/github/esphome`
 
 ---
 
-## 3. Архитектурные категории MCP-компонентов
+## 2. Server Architecture & Tech Stack
 
-Полные сигнатуры и примеры вызовов приведены в [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md):
+- **Main Module**: [server.py](server.py)
+- **MCP Transport**: `stdio` (JSON-RPC over standard input/output).
+- **Framework & Stack**: Python 3.11+ (`.venv/` virtual environment), `mcp.server.fastmcp.FastMCP`, `websockets`, `tomllib` / `tomli`.
+- **ESPHome Daemon Connection**: WebSocket `ws://<host>:<port>/ws` or `wss://<host>:<port>/ws` (when `ssl = true` or ports 443/8443).
+- **Environment Config**: read from `.env` in TOML format (`host`, `port`, `ssl`) with automatic fallback to `localhost:6052`.
+- **Logging**: strictly to `sys.stderr` (`stdout` is reserved for MCP JSON-RPC traffic).
 
-1. **Сборка, прошивка и Canary Rollback (5 инструментов)**:
+---
+
+## 3. MCP Component Categories
+
+Full signatures and call examples are documented in [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md):
+
+1. **Build, Flashing & Canary Rollback (5 tools)**:
    `validate_yaml`, `compile_firmware`, `flash_ota`, `compile_and_flash`, `flash_canary_ota`.
-2. **Мониторинг, сетевая диагностика и аппаратный аудит GPIO (6 инструментов)**:
+2. **Monitoring, Network Diagnostics & GPIO Hardware Audit (6 tools)**:
    `list_devices`, `stream_device_logs`, `decode_crash_backtrace`, `search_yaml_configs`, `troubleshoot_device`, `validate_hardware_pinout`.
-3. **Управление YAML, секретами, платами, компонентами и AST автоматизаций (10 инструментов)**:
+3. **YAML, Secrets, Boards, Components & Automation AST Management (10 tools)**:
    `manage_device_config`, `migrate_device_config`, `manage_automations`, `search_components`, `manage_secrets`, `manage_labels`, `batch_manage_devices`, `get_host_info`, `get_board_info`, `manage_build_jobs`.
-4. **Пакетные операции, артефакты, архив, Git-история и кластерная сборка (8 инструментов)**:
+4. **Batch Operations, Artifacts, Archive, Git History & Cluster Builds (8 tools)**:
    `batch_compile_and_flash`, `get_firmware_binaries`, `archive_devices`, `manage_device_labels`, `manage_version_history`, `manage_remote_build`, `authenticate_esphome`, `get_server_version`.
-5. **Контекстные ресурсы (4 ресурса)**:
+5. **Contextual Resources (4 resources)**:
    `esphome://devices`, `esphome://configs/{configuration}`, `esphome://components/{component_id}`, `esphome://boards/{board_id}`.
-6. **Интерактивные промпты (3 промпта)**:
+6. **Interactive Prompts (3 prompts)**:
    `new_device_wizard`, `troubleshoot_offline_device`, `safe_firmware_upgrade`.
 
 ---
 
-## 4. Критические правила разработки и протокола ESPHome WebSocket API
+## 4. Critical Development & ESPHome WebSocket API Rules
 
-При любой модификации [server.py](server.py) строго соблюдайте следующие правила:
+Strictly follow these rules whenever modifying [server.py](server.py):
 
-### 4.1. Нормализация путей (`configuration`)
-- Все инструменты работают через WebSocket API без прямого чтения локальной ФС.
-- Префикс `config/` в параметре `configuration` обрезается автоматически (`config/test.yaml` ➔ `test.yaml`).
-- В пакетных инструментах (`batch_compile_and_flash`, `batch_manage_devices`) списки `configurations` и `label_ids` передаются строго как массивы строк (`list[str]`).
+### 4.1. Path Normalization (`configuration`)
+- All tools operate via WebSocket API without direct local filesystem reads.
+- The `config/` prefix in `configuration` is stripped automatically (`config/test.yaml` ➔ `test.yaml`).
+- In batch tools (`batch_compile_and_flash`, `batch_manage_devices`), `configurations` and `label_ids` must be passed strictly as string lists (`list[str]`).
 
-### 4.2. Имена событий (Events) в потоковых командах
-- При вызове потоковых команд (`firmware/follow_job`, `devices/validate`) сервер ESPHome возвращает сообщения типов **`"output"`** (строки лога) и **`"result"`** (финальный статус).
-- События `job_output`, `job_completed`, `job_failed` используются **только** в глобальной шине `subscribe_events` — не путайте их!
+### 4.2. Event Names in Streaming Commands
+- Streaming commands (`firmware/follow_job`, `devices/validate`) return ESPHome messages of types **`"output"`** (log lines) and **`"result"`** (final status).
+- Events `job_output`, `job_completed`, and `job_failed` are used **only** on the global `subscribe_events` bus — do not confuse them.
 
-### 4.3. Авторизация и `ServerInfoMessage`
-- Сразу после открытия WebSocket-соединения сервер отправляет `ServerInfoMessage`.
-- Обязательно считывайте его (`await asyncio.wait_for(ws.recv(), timeout=2.0)`) и проверяйте `requires_auth`.
+### 4.3. Authentication & `ServerInfoMessage`
+- Immediately after opening a WebSocket connection, the server sends `ServerInfoMessage`.
+- Always read it (`await asyncio.wait_for(ws.recv(), timeout=2.0)`) and check `requires_auth`.
 
-### 4.4. Запрет вывода в `stdout`
-- Любые вызовы `print()` в коде сервера **категорически запрещены**, так как они разрушают JSON-RPC поток MCP в `stdout`. Используйте только `logger` с выводом в `sys.stderr`.
+### 4.4. No `stdout` Output
+- Any `print()` calls in server code are **strictly forbidden** as they corrupt the MCP JSON-RPC stream on `stdout`. Use `logger` writing to `sys.stderr` only.
 
-### 4.5. Особенности двухшаговых и потоковых команд API
-- `firmware/compile`, `firmware/upload`, `firmware/install`, `firmware/clean`, `firmware/reset_build_env` возвращают `job_id`, после чего требуют подписки через `firmware/follow_job`.
-- `devices/logs` — бесконечный поток; всегда оборачивайте чтение в `asyncio.wait_for(..., timeout)`.
-- `devices/create` может преобразовать имя файла (slugify) — всегда используйте реальное имя из `result.configuration`.
+### 4.5. Two-Step & Streaming API Commands
+- `firmware/compile`, `firmware/upload`, `firmware/install`, `firmware/clean`, and `firmware/reset_build_env` return a `job_id`, after which they require subscription via `firmware/follow_job`.
+- `devices/logs` is an infinite stream; always wrap reads in `asyncio.wait_for(..., timeout)`.
+- `devices/create` may slugify the filename — always use the actual name from `result.configuration`.
 
 ---
 
-## 5. Тестирование и контроль качества
+## 5. Testing & Quality Assurance
 
-- **Тестовый раннер**: [test/test_mcp_server.py](test/test_mcp_server.py)
-- **Манифест разрешённых тестовых устройств**: [test/test_devices.json](test/test_devices.json) (`test.yaml`, `liligo-t-internet.yaml`, `r5-gate-01.yaml` с флагами `allow_compile`, `allow_ota_flash`, `allow_state_mutation`). Запрещено использовать в тестах любые рабочие устройства вне этого манифеста!
-- **Команда запуска тестов**:
+- **Test Runner**: [test/test_mcp_server.py](test/test_mcp_server.py)
+- **Allowed Test Devices Manifest**: [test/test_devices.json](test/test_devices.json) (`test.yaml`, `liligo-t-internet.yaml`, `r5-gate-01.yaml` with `allow_compile`, `allow_ota_flash`, `allow_state_mutation` flags). Testing against any production device outside this manifest is forbidden.
+- **Test Command**:
   ```bash
   .venv/bin/python3 test/test_mcp_server.py
   ```
 
 ---
 
-## 6. Версионирование (SemVer), документация и Git Workflow
+## 6. Versioning (SemVer), Documentation & Git Workflow
 
-1. **Единый источник версии**: файл [\_\_version\_\_.py](__version__.py) (`__version__ = "X.Y.Z"`).
-2. **Скрипт повышения версии**:
+1. **Single Version Source**: [\_\_version\_\_.py](__version__.py) (`__version__ = "X.Y.Z"`).
+2. **Version Bump Script**:
    ```bash
    .venv/bin/python3 scripts/bump_version.py patch|minor|major
    ```
-3. **Синхронизация документации**: при добавлении или изменении инструментов/параметров в [server.py](server.py) обязательно синхронно обновлять [README.md](README.md), [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md), [CHANGELOG.md](CHANGELOG.md) и настоящий [AGENTS.md](AGENTS.md).
-4. **Контроль версий и коммиты**: все коммиты и расчёт версий выполняются по глобальному навыку `git-release-workflow` через MCP-сервер `release-manager` (`analyze_staged_changes_for_commit` ➔ `validate_commit_message`).
+3. **Documentation Sync & Language Policy**: when adding or changing tools/parameters in [server.py](server.py), synchronously update [README.md](README.md), [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md), [CHANGELOG.md](CHANGELOG.md), and this [AGENTS.md](AGENTS.md). Keep user-facing documentation ([README.md](README.md)) and code comments in Russian; keep this [AGENTS.md](AGENTS.md) in English.
+4. **Version Control & Commits**: execute all commits, version predictions, and PRs via the `git-release-workflow` skill using `release-worker` (profile P5, `flash`) and the `release-manager` MCP server (`analyze_staged_changes_for_commit` ➔ `validate_commit_message`).
+
+---
+
+## Agent Routing
+
+Follows global baseline `~/.gemini/config/rules/AGENTS.md`:
+- Commits & releases → `release-worker` (`git-release-workflow`, profile P5, `flash`).
+- Code edits & pytest/build runs → P4 subagent (`flash` for 1–2 files, `pro` for cross-module changes), `BypassSandbox: false`.
+- MCP verification → `mcp-worker` (P2, `esphome-local` scoping).
