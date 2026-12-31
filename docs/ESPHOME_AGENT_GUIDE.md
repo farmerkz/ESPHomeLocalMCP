@@ -142,8 +142,8 @@
 
 1. **Анализ существующих автоматизаций и доступных сущностей:**
    ```python
-   # Чтение структуры триггеров в устройстве
-   manage_automations(action="parse", configuration="livingroom-light.yaml")
+   # Чтение структуры триггеров в устройстве (include_nested=True ищет также sub-entity on_* блоки вне AST)
+   manage_automations(action="parse", configuration="livingroom-light.yaml", include_nested=True)
    # Получение доступных ID компонентов и скриптов
    manage_automations(action="available", configuration="livingroom-light.yaml")
    ```
@@ -160,6 +160,7 @@
    ```
 3. **Точечная вставка автоматизации (Dry-Run ➔ Apply):**
    ```python
+   # Обязательный формат элементов actions — ActionNode (ключи action_id, params; НЕ action/id)
    automation_dict = {
        "trigger_id": "on_click",
        "trigger_params": {},
@@ -316,8 +317,8 @@
 |---|---|---|---|
 | `validate_yaml` | Compile/Flash | `configuration` | Быстрая валидация YAML синтаксиса |
 | `compile_firmware` | Compile/Flash | `configuration, force_local` | Компиляция прошивки в ELF/BIN |
-| `flash_ota` | Compile/Flash | `configuration, port, bootloader` | Прошивка готового бинарника (OTA/IP/Serial) с проверкой Signed OTA |
-| `compile_and_flash` | Compile/Flash | `configuration, port, force_local, bootloader` | Полный цикл сборки и прошивки с проверкой Signed OTA |
+| `flash_ota` | Compile/Flash | `configuration, port, bootloader, wait_for_online, online_timeout` | Прошивка готового бинарника (OTA/IP/Serial), проверка Signed OTA, подсказка о перезагрузке или ожидание `online` |
+| `compile_and_flash` | Compile/Flash | `configuration, port, force_local, bootloader, wait_for_online, online_timeout` | Полный цикл сборки и прошивки с проверкой Signed OTA, подсказкой о перезагрузке или ожиданием `online` |
 | `flash_canary_ota` | Canary Deploy | `configuration, port, monitor_seconds, auto_rollback` | Безопасная Canary OTA-прошивка с проверкой Signed OTA, baseline-снимком, сторожевым мониторингом и авто-откатом при Bootloop |
 | `list_devices` | Monitoring | `host, port` | Список устройств (вкл. `devices/` подкаталог), IP, статусы онлайн, Signed OTA, `load_error` и dirty-флаги |
 | `stream_device_logs` | Monitoring | `configuration, port, duration_seconds, lines_count, no_states, level, tags, max_lines` | Потоковые runtime-логи (OTA/Serial) с фильтрацией шума состояний, уровня и тегов |
@@ -326,9 +327,9 @@
 | `troubleshoot_device` | Network | `configuration, action` (`probe`, `states`) | Глубокая диагностика DNS/mDNS/ICMP RTT |
 | `validate_hardware_pinout` | Hardware Audit | `configuration, content` | Статический и аппаратный аудит GPIO: детекция конфликтов Flash/Strapping/Input-only пинов, шины I2C |
 | `manage_device_config` | YAML CRUD | `action, configuration, content, new_name, new_friendly_name, board_id, fields, expected, with_hash, expected_hash, edits...` | CRUD конфигураций, генерация по плате, `get(with_hash=True)`, точечный CAS `edit`, `edit_friendly_name`, переименование с `new_friendly_name`, ключ (`key`), вставка компонентов (`add_component`), метаданные (`metadata`), импорт (`import`), сокрытие (`ignore`) |
-| `manage_package_files` | Packages | `action, path, new_path, content, configuration, skip` | Управление package-YAML в подпапках (`list`, `create`, `delete`, `rename`, `usage`, `dependencies`) |
-| `migrate_device_config` | Migration | `configuration, content, apply` | Автомиграция устаревшего YAML синтаксиса |
-| `manage_automations` | AST Automations| `action, configuration, component_id, trigger, automation, expected, apply, refs` | Парсинг и мутация автоматизаций, каталоги эффектов/фильтров, паспорта схем (`docs`) |
+| `manage_package_files` | Packages | `action, path, new_path, content, configuration, skip, include_external, cleanup_empty_dirs` | Управление package-YAML (`list` с внешними пакетами через `files/dependencies`, `create`, `delete` с `cleanup_empty_dirs`, `rename`, `usage` с fallback для `../`, `dependencies`) |
+| `migrate_device_config` | Migration | `configuration, content, apply` | Автомиграция YAML: нативные правила `editor/migrate_config` (`api.services` ➔ `actions`, `service` ➔ `action`, `clk_mode` ➔ `clk`, `rgb_order` ➔ `channel_colors`, `rp2040:` ➔ `rp2:`) + локальное правило MCP (legacy `ota:` ➔ `- platform: esphome`, предупреждение для `safe_mode:`) |
+| `manage_automations` | AST Automations| `action, configuration, component_id, trigger, automation, expected, apply, refs, include_nested` | Парсинг AST (вкл. вложенные sub-entity триггеры `on_*`), каталоги эффектов/фильтров, паспорта (`docs`), валидация `ActionNode` (`action_id`, `params`) |
 | `search_components` | Catalog | `action, query, category, platform, component_id, configuration...` | База >940 компонентов, зависимости шин, режимы пинов, инспекция всех компонентов устройства (`device_components`) |
 | `manage_secrets` | Secrets | `action, key, value, ssid, password, psk, overwrite` | Безопасное управление `secrets.yaml` и Wi-Fi (`config/set_wifi_credentials` с `password`) с защитой перезаписи |
 | `manage_labels` | Labels | `action, label_id, name, color` | CRUD каталога меток (тегов) парка |
@@ -337,12 +338,12 @@
 | `get_board_info` | Boards | `action, board_id, platform, variant, mcu, tag...` | База данных плат, MCU, чипов, распиновка |
 | `manage_build_jobs` | Build Queue | `action, configuration, job_id, status_filter` | Очередь сборки, отмена, сброс кэша (`clean`, `reset_env`), щадящая очистка (`prune_env`), профилирование памяти (`analyze_memory`) |
 | `batch_compile_and_flash`| Batch Build | `configurations, action, port, force_local, bootloader` | Пакетная компиляция и прошивка группы устройств |
-| `get_firmware_binaries` | Artifacts | `configuration, action, file, save_path` | Инспекция артефактов, выпуск токенов с `md5` и безопасное HTTP-скачивание с проверкой MD5 |
+| `get_firmware_binaries` | Artifacts | `configuration, action, file, save_path, include_metadata` | Инспекция артефактов (`list` с размером, `md5` и `Last-Modified`), выпуск токенов с `md5` и HTTP-скачивание с проверкой MD5 |
 | `archive_devices` | Archive | `action, configuration` | Мягкая архивация, просмотр и восстановление |
 | `manage_device_labels` | Device Labels | `configuration, label_ids` | Установка/снятие меток конкретного устройства |
 | `manage_version_history`| Git Versioning | `action, configuration, sha, sha_compare, max_count...` | Нативный `version_history/*` и Git fallback: коммиты (`log`), diff (`diff`), show, deleted, restore |
 | `manage_remote_build` | Cluster Build | `action, enabled, cleanup_ttl_seconds, hostname, target_port...`| Мониторинг кластера (вкл. `pairings` и `analyze_memory_supported`), Noise XX сопряжение, окно сопряжения (`set_pairing_window`), ротация identity (`rotate_identity`), диспетчер (`set_offloader_settings`) |
-| `authenticate_esphome` | Security | `action, username, password, token` | Вход (`login`), отзыв токенов сессии (`logout`) и продление доступа (`refresh`) |
+| `authenticate_esphome` | Security | `action, username, password, token` | Вход (`login`), отзыв токенов сессии (`logout`) и продление доступа (`refresh`); различает `requires_auth=false` и невалидный токен |
 | `get_server_version` | Server | — | SemVer версия MCP-сервера, протокол, ресурсы и промпты |
 
 ---
@@ -353,7 +354,9 @@
 
 | Ресурс (URI) | Формат | Описание |
 |---|:---:|---|
-| `esphome://devices` | JSON | Живой реестр устройств со статусами онлайн/офлайн, адресами и версиями. Используйте для быстрого обзора парка. |
+| `esphome://devices` | JSON | Живой реестр устройств со статусами онлайн/офлайн, адресами, версиями и полем `resource_templates`. |
+
+> **Примечание:** в соответствии со спецификацией MCP, `resources/list` возвращает только статический ресурс `esphome://devices`; шаблонные URI (`esphome://configs/{configuration}`, `esphome://components/{component_id}`, `esphome://boards/{board_id}`) экспозиционируются через `resources/templates/list` и перечислены в описании и JSON-ответе `esphome://devices`.
 | `esphome://configs/{configuration}` | YAML | Чистый YAML файл устройства. Удобно для чтения текущей конфигурации без лишнего форматирования. |
 | `esphome://components/{component_id}` | JSON | Полная схема параметров компонента `config_entries`, типы полей, требования к шинам. |
 | `esphome://boards/{board_id}` | JSON | Аппаратная распиновка платы, доступные GPIO, strapping/flash ограничения. |

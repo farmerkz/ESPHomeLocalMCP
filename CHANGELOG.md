@@ -11,6 +11,24 @@
 
 ---
 
+## [1.19.1] - 2026-12-31
+
+### Fixed (Замечания комплексного тестирования v1.19.0 — Issue #1)
+- **`authenticate_esphome` (`requires_auth=false`)**: расширена проверка отключённой аутентификации на все действия (`login`, `refresh`, `logout`) — сервер больше не возвращает общую ошибку неверных учётных данных при `requires_auth=false`.
+- **Экспозиция шаблонных MCP-ресурсов**: в описание и JSON-ответ `esphome://devices` добавлен перечень шаблонных URI (`resource_templates`), публикуемых через `resources/templates/list` (`esphome://configs/{configuration}`, `esphome://components/{component_id}`, `esphome://boards/{board_id}`).
+- **`manage_automations` (`ActionNode` и вложенные триггеры)**:
+  - В docstring добавлен точный формат и пример `ActionNode` (`action_id`, `params`, `conditions`) и реализована ранняя локальная предвалидация `automation.actions` в `upsert`.
+  - В `action="parse"` добавлен параметр `include_nested=True` и pure-Python сканер `_scan_nested_yaml_triggers()` для обнаружения вложенных sub-entity триггеров `on_*` (например, `binary_sensor` → `stream_server` → `connected:` → `on_press`/`on_release`), пропускаемых нативным AST `automations/parse`.
+- **`migrate_device_config` (legacy `ota:`)**: добавлен хелпер `apply_local_yaml_migrations()` для структурного преобразования legacy mapping-формата `ota:` в список `- platform: esphome` (идемпотентно, с предупреждением при обнаружении `safe_mode:`); нативные и локальные правила явно перечислены в документации инструмента.
+- **`flash_ota` / `compile_and_flash` (окно перезагрузки OTA)**: добавлены опциональные параметры `wait_for_online: bool = False` и `online_timeout: int = 20`. При `wait_for_online=False` в ответ об успешной OTA-прошивке добавляется подсказка о паузе перед вызовом `stream_device_logs` (или использовании `wait_for_online=True` / `flash_canary_ota`); при `wait_for_online=True` выполняется опрос `devices/get_states` до возврата устройства в `online`.
+- **`get_firmware_binaries(action="list")`**: добавлен параметр `include_metadata: bool = True` и легковесная HTTP-проба заголовков `_probe_binary_http_metadata()` (`HEAD` с fallback на `GET` без скачивания тела), выводящая размер артефактов в байтах, `MD5` и `Last-Modified`.
+- **`manage_package_files` (внешние пакеты и очистка пустых папок)**:
+  - В `action="list"` добавлен параметр `include_external: bool = True`, агрегирующий внешние пакеты вне `config_dir` через граф `files/dependencies` всех устройств.
+  - В `action="usage"` добавлен автоматический WebSocket-fallback через `files/dependencies` для внешних путей (`../...`) с сопоставлением относительных путей и абсолютных путей от Device Builder.
+  - В `action="delete"` добавлен опциональный параметр `cleanup_empty_dirs: bool = False` для безопасного каскадного удаления опустевших подпапок внутри локального `config_dir` (защищая `devices/`, `archive/` и скрытые каталоги).
+- **Тесты**: добавлены 6 новых модульных тестов в `test/test_mcp_server.py` (всего 38 unit-тестов), обновлены проверки сигнатур и `test_authenticate_esphome_actions`.
+
+---
 ## [1.19.0] - 2026-12-31
 
 ### Added (Актуализация API 2026.12 / Device Builder 1.30.2 — Этап 5)

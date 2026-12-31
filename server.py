@@ -10,6 +10,8 @@ import subprocess
 import uuid
 import hashlib
 import urllib.request
+import urllib.error
+import posixpath
 from __version__ import __version__, __version_info__
 
 try:
@@ -644,11 +646,131 @@ async def _check_signed_ota_precondition(
     return None
 
 
+async def _wait_for_device_online(
+    host: str,
+    api_port: int | None,
+    config_name: str,
+    initial_delay: float = 4.0,
+    timeout: float = 20.0
+) -> tuple[bool, float, str]:
+    """
+    Ожидает возврата устройства в статус 'online' после OTA-перезагрузки.
+    Сначала выдерживает initial_delay (чтобы не сработал старый кэш online),
+    затем опрашивает devices/get_states каждые 1.5 сек до истечения timeout.
+    """
+    loop = asyncio.get_running_loop()
+    start_time = loop.time()
+    effective_timeout = max(5.0, min(120.0, float(timeout)))
+    delay = max(0.0, min(effective_timeout, float(initial_delay)))
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+    url = get_ws_url(host, api_port)
+    last_state = "unknown"
+    attempt = 0
+
+    while True:
+        elapsed = loop.time() - start_time
+        if elapsed >= effective_timeout:
+            return (False, elapsed, last_state)
+
+        attempt += 1
+        remaining = max(1.0, effective_timeout - elapsed)
+        try:
+            async with websockets.connect(url, ping_interval=None) as ws:
+                first_msg_raw = await asyncio.wait_for(ws.recv(), timeout=min(2.0, remaining))
+                first_msg = json.loads(first_msg_raw)
+                if first_msg.get("requires_auth"):
+                    return (False, loop.time() - start_time, "requires_auth")
+
+                msg_id = f"wait_online_{attempt}"
+                await ws.send(json.dumps({
+                    "command": "devices/get_states",
+                    "message_id": msg_id,
+                    "args": {}
+                }))
+                while True:
+                    wait_left = max(0.5, min(3.0, effective_timeout - (loop.time() - start_time)))
+                    raw = await asyncio.wait_for(ws.recv(), timeout=wait_left)
+                    data = json.loads(raw)
+                    if data.get("message_id") != msg_id:
+                        continue
+                    if data.get("error_code") or data.get("type") == "error":
+                        last_state = str(data.get("error_code") or "error")
+                        break
+                    states = data.get("result", {}) or {}
+                    if isinstance(states, dict):
+                        st_val = states.get(config_name)
+                        if isinstance(st_val, str):
+                            last_state = st_val
+                        elif isinstance(st_val, dict):
+                            last_state = str(st_val.get("state") or "unknown")
+                        else:
+                            last_state = "unknown"
+                        if last_state.lower() == "online":
+                            return (True, loop.time() - start_time, "online")
+                    break
+        except Exception as e:
+            last_state = f"connect_error:{type(e).__name__}"
+
+        remaining_after = effective_timeout - (loop.time() - start_time)
+        if remaining_after <= 0:
+            return (False, loop.time() - start_time, last_state)
+        await asyncio.sleep(min(1.5, remaining_after))
+
+
+async def _post_flash_ota_feedback(
+    res: str,
+    target_port: str,
+    host: str,
+    api_port: int | None,
+    config_name: str,
+    wait_for_online: bool,
+    online_timeout: int
+) -> str:
+    """
+    Добавляет ожидание перезагрузки (при wait_for_online=True) или подсказку о паузе
+    после успешной OTA-прошивки. Текст подсказки не содержит слово 'ОШИБКА',
+    чтобы не нарушать строковые проверки в flash_canary_ota.
+    """
+    if is_serial_port(target_port):
+        return res
+    first_line = res.splitlines()[0] if res else ""
+    if "УСПЕШНО" not in first_line or "ОШИБКА" in first_line:
+        return res
+
+    if wait_for_online:
+        clamped_timeout = max(5, min(120, int(online_timeout)))
+        is_online, elapsed, last_state = await _wait_for_device_online(
+            host=host,
+            api_port=api_port,
+            config_name=config_name,
+            initial_delay=4.0,
+            timeout=float(clamped_timeout)
+        )
+        if is_online:
+            return f"{res}\n\n🟢 Устройство `{config_name}` вышло в онлайн после OTA за {elapsed:.1f} сек."
+        return (
+            f"{res}\n\n⚠️ Устройство `{config_name}` не успело перейти в статус `online` за "
+            f"{elapsed:.1f} сек (последний статус: `{last_state}`). "
+            f"Выдержите паузу перед вызовом `stream_device_logs` или проверьте узел через `troubleshoot_device`."
+        )
+
+    return (
+        f"{res}\n\n"
+        f"💡 Примечание: после OTA-прошивки устройство перезагружается (~5–10 сек). "
+        f"Перед немедленным вызовом `stream_device_logs` выдержите паузу, передайте "
+        f"`wait_for_online=True` или используйте `flash_canary_ota`."
+    )
+
+
 @mcp.tool()
 async def flash_ota(
     configuration: str,
     port: str = "OTA",
     bootloader: bool = False,
+    wait_for_online: bool = False,
+    online_timeout: int = 20,
     host: str = DEFAULT_HOST,
     api_port: int = DEFAULT_PORT
 ) -> str:
@@ -661,6 +783,9 @@ async def flash_ota(
       - port: целевой порт/адрес прошивки устройства. По умолчанию "OTA" (по воздуху).
               Также поддерживается явный IP-адрес/hostname ("192.168.1.105") или serial-порт ("/dev/ttyUSB0", "COM3")
       - bootloader: если True, прошивает также образ bootloader
+      - wait_for_online: если True, после успешной OTA-прошивки ждёт возврата устройства в статус online
+                         (по умолчанию False — безопасно для deep_sleep; в ответ добавляется подсказка о паузе)
+      - online_timeout: таймаут ожидания online в секундах (5–120, по умолчанию 20)
       - host: хост сервера ESPHome (по умолчанию из .env или localhost)
       - api_port: сетевой порт WebSocket API ESPHome (по умолчанию из .env или 6052)
     """
@@ -674,7 +799,8 @@ async def flash_ota(
     args: dict = {"configuration": config_name, "port": target_port}
     if bootloader:
         args["bootloader"] = True
-    return await execute_ws_command(host, "firmware/upload", args, port=api_port)
+    res = await execute_ws_command(host, "firmware/upload", args, port=api_port)
+    return await _post_flash_ota_feedback(res, target_port, host, api_port, config_name, wait_for_online, online_timeout)
 
 @mcp.tool()
 async def compile_and_flash(
@@ -682,6 +808,8 @@ async def compile_and_flash(
     port: str = "OTA",
     force_local: bool = False,
     bootloader: bool = False,
+    wait_for_online: bool = False,
+    online_timeout: int = 20,
     host: str = DEFAULT_HOST,
     api_port: int = DEFAULT_PORT
 ) -> str:
@@ -695,6 +823,9 @@ async def compile_and_flash(
               Также поддерживается явный IP-адрес/hostname ("192.168.1.105") или serial-порт ("/dev/ttyUSB0", "COM3")
       - force_local: если True, принудительная локальная компиляция без кэша
       - bootloader: если True, прошивает также загрузчик (bootloader)
+      - wait_for_online: если True, после успешной OTA-прошивки ждёт возврата устройства в статус online
+                         (по умолчанию False — безопасно для deep_sleep; в ответ добавляется подсказка о паузе)
+      - online_timeout: таймаут ожидания online в секундах (5–120, по умолчанию 20)
       - host: хост сервера ESPHome (по умолчанию из .env или localhost)
       - api_port: сетевой порт WebSocket API ESPHome (по умолчанию из .env или 6052)
     """
@@ -710,7 +841,8 @@ async def compile_and_flash(
         args["force_local"] = True
     if bootloader:
         args["bootloader"] = True
-    return await execute_ws_command(host, "firmware/install", args, port=api_port)
+    res = await execute_ws_command(host, "firmware/install", args, port=api_port)
+    return await _post_flash_ota_feedback(res, target_port, host, api_port, config_name, wait_for_online, online_timeout)
 
 # ==========================================
 # ФАЗА P0: ИНСТРУМЕНТЫ МОНИТОРИНГА И ОТЛАДКИ
@@ -1490,6 +1622,115 @@ def apply_yaml_diff(original: str, diff: dict) -> str:
     return "".join(migrated_lines)
 
 
+def apply_local_yaml_migrations(yaml_text: str) -> tuple[str, list[dict], list[str]]:
+    """
+    Применяет локальные правила структурной миграции YAML, которые не покрываются
+    нативной командой editor/migrate_config Device Builder:
+      - legacy mapping-формат корневого блока `ota:` (без `- platform:`) ->
+        преобразуется в список с `- platform: esphome`.
+      - при наличии `safe_mode:` внутри legacy `ota:` выдаётся предупреждение
+        о необходимости ручного переноса в корневой компонент `safe_mode:`.
+    Возвращает кортеж (migrated_text, local_changes, warnings).
+    """
+    if not yaml_text:
+        return yaml_text, [], []
+
+    lines = yaml_text.splitlines(keepends=True)
+    local_changes: list[dict] = []
+    warnings: list[str] = []
+    out_lines: list[str] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line = lines[idx]
+        if re.match(r"^ota:\s*(#.*)?\r?\n?$", line):
+            out_lines.append(line)
+            idx += 1
+
+            # Собираем дочерний блок ota: (все строки с отступом > 0, пустые строки и комментарии с отступом)
+            block_lines: list[str] = []
+            while idx < total:
+                cur = lines[idx]
+                stripped = cur.strip()
+                if not stripped:
+                    block_lines.append(cur)
+                    idx += 1
+                    continue
+                indent = len(cur) - len(cur.lstrip(" "))
+                if indent > 0:
+                    block_lines.append(cur)
+                    idx += 1
+                    continue
+                break
+
+            # Отделяем хвостовые пустые строки за пределами блока
+            trailing_blank: list[str] = []
+            while block_lines and not block_lines[-1].strip():
+                trailing_blank.insert(0, block_lines.pop())
+
+            # Выделяем значимые строки (не пустые и не комментарии)
+            sig_lines = [bl for bl in block_lines if bl.strip() and not bl.lstrip().startswith("#")]
+            if not sig_lines:
+                out_lines.extend(block_lines)
+                out_lines.extend(trailing_blank)
+                continue
+
+            first_sig = sig_lines[0].lstrip(" ")
+            has_platform_list = first_sig.startswith("- ") or any(
+                re.match(r"^\s*-\s+platform\s*:", bl) for bl in sig_lines
+            ) or any(
+                re.match(r"^\s*platform\s*:", bl) for bl in sig_lines
+            )
+            has_mapping_key = re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*\s*:", first_sig) is not None
+
+            if has_platform_list or not has_mapping_key:
+                out_lines.extend(block_lines)
+                out_lines.extend(trailing_blank)
+                continue
+
+            # Определяем минимальный отступ значимых дочерних строк
+            base_indent = min(len(bl) - len(bl.lstrip(" ")) for bl in sig_lines)
+            if base_indent < 2:
+                base_indent = 2
+
+            newline = "\r\n" if line.endswith("\r\n") else "\n"
+            out_lines.append(f"{' ' * base_indent}- platform: esphome{newline}")
+
+            has_safe_mode = False
+            for bl in block_lines:
+                if not bl.strip():
+                    out_lines.append(bl)
+                    continue
+                bl_indent = len(bl) - len(bl.lstrip(" "))
+                if bl_indent == base_indent and re.match(r"^\s*safe_mode\s*:", bl):
+                    has_safe_mode = True
+                out_lines.append(f"  {bl}")
+
+            out_lines.extend(trailing_blank)
+
+            if has_safe_mode:
+                warnings.append(
+                    "В блоке `ota` обнаружен ключ `safe_mode`: начиная с ESPHome 2024.6 "
+                    "`safe_mode` вынесен в отдельный корневой компонент `safe_mode:` — "
+                    "перенесите его вручную из `ota` в корень конфигурации."
+                )
+
+            local_changes.append({
+                "scope": "ota",
+                "old": "ota: (legacy mapping)",
+                "new": "ota: [{platform: esphome, ...}]",
+                "since": "2024.6.0",
+                "source": "mcp-local",
+            })
+            continue
+
+        out_lines.append(line)
+        idx += 1
+
+    return "".join(out_lines), local_changes, warnings
+
+
 @mcp.tool()
 async def migrate_device_config(
     configuration: str = "",
@@ -1501,9 +1742,13 @@ async def migrate_device_config(
     """
     Инструмент 10 (P1): Автоматическая миграция устаревшего YAML синтаксиса ESPHome.
 
-    Анализирует YAML на наличие устаревших директив и ключевых слов (services -> actions,
-    clk_mode -> clk, rgb_order -> channel_colors, rp2040: -> rp2: и др.), получает дифференциальный
-    патч через API (editor/migrate_config) и опционально применяет его к файлу устройства.
+    Сочетает нативный движок миграций ESPHome API (editor/migrate_config) и локальные
+    структурные правила MCP:
+      - Нативные правила (editor/migrate_config): `api.services` -> `actions`, `service` -> `action`,
+        `clk_mode` -> `clk`, `rgb_order` -> `channel_colors`, `rp2040:` -> `rp2:` и др.
+        (набор зависит от установленной версии ESPHome Core).
+      - Локальные правила MCP: преобразование legacy mapping-формата `ota:` (без `- platform:`)
+        в список платформ `- platform: esphome` (с предупреждением при наличии `safe_mode:`).
 
     Параметры:
       - configuration:  имя YAML-файла устройства (например "test.yaml"). Если указан,
@@ -1570,28 +1815,36 @@ async def migrate_device_config(
                 yaml_diff = result.get("yaml_diff") if isinstance(result, dict) else None
                 changes = result.get("changes", []) if isinstance(result, dict) else []
 
-                if not yaml_diff and not changes:
+                intermediate_content = apply_yaml_diff(target_content, yaml_diff) if yaml_diff else target_content
+                migrated_content, local_changes, local_warnings = apply_local_yaml_migrations(intermediate_content)
+                all_changes = list(changes) + local_changes
+
+                if not yaml_diff and not all_changes:
                     target_label = f"устройства `{config_name}`" if config_name else "переданного YAML"
                     return f"✅ Конфигурация {target_label} не требует миграции — синтаксис полностью актуален."
 
-                migrated_content = apply_yaml_diff(target_content, yaml_diff)
-
                 output = ["### 🔄 Анализ миграции синтаксиса ESPHome:\n"]
-                if changes:
+                if all_changes:
                     output.append("**Обнаруженные устаревшие директивы:**")
-                    for ch in changes:
+                    for ch in all_changes:
                         scope = ch.get("scope", "")
                         old_field = ch.get("old", "")
                         new_field = ch.get("new", "")
                         since = ch.get("since", "")
-                        scope_str = f" `{scope}.{old_field}`" if scope else f" `{old_field}`"
+                        src_tag = " *(локальное правило MCP)*" if ch.get("source") == "mcp-local" else ""
+                        scope_str = f" `{scope}.{old_field}`" if scope and ch.get("source") != "mcp-local" else f" `{old_field}`"
                         since_str = f" (устарело с версии {since})" if since else ""
-                        output.append(f"- {scope_str} ➔ `{new_field}`{since_str}")
+                        output.append(f"- {scope_str} ➔ `{new_field}`{since_str}{src_tag}")
+
+                if local_warnings:
+                    output.append("\n**⚠️ Предупреждения (требуется ручная проверка):**")
+                    for warn_txt in local_warnings:
+                        output.append(f"- {warn_txt}")
 
                 if yaml_diff:
                     from_l = yaml_diff.get("fromLine")
                     to_l = yaml_diff.get("toLine")
-                    output.append(f"\n**Дифференциальный патч (строки {from_l}–{to_l}):**")
+                    output.append(f"\n**Нативный дифференциальный патч (строки {from_l}–{to_l}):**")
                     output.append("```yaml")
                     output.append(yaml_diff.get("replacement", "").strip())
                     output.append("```")
@@ -3723,6 +3976,160 @@ async def manage_version_history(
         return error_msg
 
 
+def _validate_automation_payload(automation: dict) -> str | None:
+    """
+    Выполняет раннюю локальную валидацию словаря automation для automations/upsert,
+    проверяя обязательный формат элементов ActionNode (action_id, params).
+    """
+    if "actions" not in automation:
+        return None
+    actions = automation.get("actions")
+    if not isinstance(actions, list):
+        return (
+            "Ошибка: поле `automation.actions` должно быть списком объектов ActionNode. "
+            'Пример: `{"trigger_id": "switch.on_turn_on", "trigger_params": {}, '
+            '"actions": [{"action_id": "logger.log", "params": {"format": "Turned ON"}, "conditions": []}]}`.'
+        )
+    for idx, act in enumerate(actions):
+        if not isinstance(act, dict):
+            return (
+                f"Ошибка: элемент `automation.actions[{idx}]` должен быть словарём ActionNode. "
+                'Пример: `{"action_id": "logger.log", "params": {"format": "Turned ON"}, "conditions": []}`.'
+            )
+        action_id = act.get("action_id")
+        if not isinstance(action_id, str) or not action_id.strip():
+            bad_keys = ", ".join(f"`{k}`" for k in act.keys()) or "(пустой объект)"
+            return (
+                f"Ошибка: элемент `automation.actions[{idx}]` не содержит обязательного непустого строкового поля `action_id` "
+                f"(переданы ключи: {bad_keys}). Ожидаемый формат ActionNode: "
+                '`{"action_id": "logger.log", "params": {"format": "Turned ON"}, "conditions": []}`.'
+            )
+        if "params" in act and act["params"] is not None and not isinstance(act["params"], dict):
+            return (
+                f"Ошибка: поле `automation.actions[{idx}].params` должно быть словарём (dict)."
+            )
+    return None
+
+
+def _scan_nested_yaml_triggers(
+    yaml_text: str,
+    parsed_ranges: list[tuple[int, int]] | None = None
+) -> list[dict]:
+    """
+    Сканирует YAML на наличие блоков триггеров `on_*:` (в том числе внутри вложенных
+    sub-entity, таких как `binary_sensor` -> `stream_server` -> `connected:`),
+    не попавших в диапазоны строк от нативного AST `automations/parse`.
+    """
+    if not yaml_text:
+        return []
+
+    ranges = parsed_ranges or []
+    lines = yaml_text.splitlines()
+    total = len(lines)
+    stack: list[tuple[int, str]] = []
+    in_block_scalar = False
+    block_scalar_parent_indent = -1
+    found: list[dict] = []
+
+    def _is_covered(line_no: int) -> bool:
+        return any(start <= line_no <= end for start, end in ranges)
+
+    i = 0
+    while i < total:
+        raw_line = lines[i]
+        line_no = i + 1
+        stripped = raw_line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if in_block_scalar:
+            if indent > block_scalar_parent_indent:
+                i += 1
+                continue
+            in_block_scalar = False
+            block_scalar_parent_indent = -1
+
+        if stripped.startswith("#"):
+            i += 1
+            continue
+
+        # Учёт списочного элемента "- key: value"
+        is_list_item = False
+        content = raw_line[indent:]
+        key_indent = indent
+        if content.startswith("- ") or content == "-":
+            is_list_item = True
+            after_dash = content[2:] if content.startswith("- ") else ""
+            # Отступ ключа внутри элемента списка
+            key_indent = indent + 2 + (len(after_dash) - len(after_dash.lstrip(" ")))
+            content = after_dash.lstrip(" ")
+
+        m_key = re.match(r"^([a-zA-Z0-9_.-]+)\s*:(.*)$", content)
+        if not m_key:
+            i += 1
+            continue
+
+        key_name = m_key.group(1)
+        val_part = m_key.group(2).strip()
+        # Убираем inline-комментарий для проверки индикатора блочного скаляра
+        val_no_comment = re.sub(r"\s+#.*$", "", val_part).strip()
+
+        # Обновляем стек контекста с учётом отступа
+        pop_threshold = indent if is_list_item else key_indent
+        while stack and stack[-1][0] >= pop_threshold:
+            stack.pop()
+
+        if re.match(r"^on_[a-z0-9_]+$", key_name):
+            if not _is_covered(line_no):
+                path_parts = [name for _, name in stack] + [key_name]
+                # Извлекаем блок триггера (до строки с отступом <= key_indent)
+                end_idx = i
+                j = i + 1
+                last_non_blank = i
+                while j < total:
+                    next_line = lines[j]
+                    next_stripped = next_line.strip()
+                    if not next_stripped:
+                        j += 1
+                        continue
+                    next_indent = len(next_line) - len(next_line.lstrip(" "))
+                    if next_indent > key_indent:
+                        last_non_blank = j
+                        j += 1
+                        continue
+                    break
+                end_idx = last_non_blank
+                block_text = "\n".join(lines[i:end_idx + 1])
+                found.append({
+                    "path": " > ".join(path_parts),
+                    "trigger": key_name,
+                    "from_line": line_no,
+                    "to_line": end_idx + 1,
+                    "raw_yaml": block_text,
+                })
+
+        # Проверяем начало блочного скаляра (например lambda: |-)
+        if val_no_comment in ("|", "|-", "|+", ">", ">-", ">+"):
+            in_block_scalar = True
+            block_scalar_parent_indent = key_indent
+
+        # Добавляем ключ в стек, если значение не является скалярным литералом на той же строке
+        if not val_no_comment:
+            stack.append((key_indent, key_name))
+        else:
+            # Даже если есть значение, у "- platform: ..." другие ключи идут на том же key_indent
+            if is_list_item:
+                pass
+
+        i += 1
+
+    return found
+
+
 @mcp.tool()
 async def manage_automations(
     action: str = "parse",
@@ -3738,6 +4145,7 @@ async def manage_automations(
     board_id: str = "",
     refs: list | dict | str | None = None,
     include_advanced: bool = False,
+    include_nested: bool = True,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT
 ) -> str:
@@ -3750,7 +4158,8 @@ async def manage_automations(
 
     Параметр action поддерживает:
       - "parse"         — разбор и вывод всех автоматизаций устройства в виде AST дерева (automations/parse).
-                          Требует: configuration.
+                          При include_nested=True дополнительно сканирует вложенные sub-entity триггеры `on_*`,
+                          пропущенные нативным парсером. Требует: configuration.
       - "available"     — список доступных сущностей, триггеров и действий для устройства (automations/get_available).
                           Требует: configuration.
       - "triggers"      — глобальный каталог доступных триггеров ESPHome (automations/get_triggers).
@@ -3767,8 +4176,11 @@ async def manage_automations(
                           Требует: refs (список объектов до 50 шт, например [{'type': 'actions', 'id': 'switch.toggle'}]).
                           Опционально: include_advanced (bool).
       - "upsert"        — точечное добавление или обновление блока автоматизации в YAML-файле (automations/upsert).
-                          Требует: configuration, component_id, trigger, automation (структура триггера и действий).
-                          Опционально: kind ("component_on" по умолчанию), expected (ожидаемый YAML-блок), apply (True для автоматического сохранения).
+                          Требует: configuration, component_id, trigger, automation.
+                          Обязательный формат элементов `automation.actions` — `ActionNode`:
+                          `{"action_id": "logger.log", "params": {"format": "Turned ON"}, "conditions": []}`
+                          (ключи `action`/`id` не поддерживаются).
+                          Опционально: kind ("component_on" по умолчанию), expected (ожидаемый YAML-блок), apply (True для сохранения).
       - "delete"        — точечное удаление блока автоматизации из YAML-файла (automations/delete).
                           Требует: configuration, component_id, trigger.
                           Опционально: kind ("component_on" по умолчанию), expected (ожидаемый YAML-блок), apply (True для автоматического сохранения).
@@ -3779,7 +4191,9 @@ async def manage_automations(
       - component_id:     ID сущности/компонента (например "relay_switch", "test_button")
       - trigger:          имя триггера (например "on_turn_on", "on_press", "on_value")
       - kind:             тип обработчика ("component_on" по умолчанию, "interval", "script" и др.)
-      - automation:       словарь описания автоматизации (trigger_id, actions, trigger_params)
+      - automation:       словарь описания автоматизации с `trigger_id`, `trigger_params` и списком `actions` (ActionNode).
+                          Пример:
+                          {"trigger_id": "switch.on_turn_on", "trigger_params": {}, "actions": [{"action_id": "logger.log", "params": {"format": "ON"}, "conditions": []}]}
       - expected:         ожидаемое текущее содержимое блока в YAML (для оптимистичной блокировки, опционально)
       - apply:            флаг сохранения изменений в файл на диск (save: true при True, иначе dry-run)
       - query:            поисковый фильтр для каталогов
@@ -3787,6 +4201,7 @@ async def manage_automations(
       - board_id:         ID платы для фильтрации световых эффектов
       - refs:             список ссылок на паспорта автоматизаций для action="docs" ([{'type': '...', 'id': '...'}])
       - include_advanced: выводить ли расширенные/скрытые поля в схеме паспортов
+      - include_nested:   в action="parse" дополнительно искать вложенные sub-entity триггеры `on_*`, пропущенные AST (по умолчанию True)
       - host:             хост сервера ESPHome
       - port:             сетевой порт WebSocket API ESPHome
     """
@@ -3812,6 +4227,9 @@ async def manage_automations(
             return "Ошибка: для действия 'upsert' необходимо указать параметр 'trigger' (имя триггера, например 'on_turn_on')."
         if not automation or not isinstance(automation, dict):
             return "Ошибка: для действия 'upsert' необходимо указать словарь 'automation' с описанием триггера и действий."
+        payload_err = _validate_automation_payload(automation)
+        if payload_err:
+            return payload_err
 
     if action == "delete":
         if not cfg_clean:
@@ -4033,29 +4451,80 @@ async def manage_automations(
                 if data.get("error_code"):
                     return f"Ошибка парсинга автоматизаций ({cfg_clean}): {data.get('details', data)}"
                 items = data.get("result", []) or []
-                if not items:
+
+                parsed_ranges: list[tuple[int, int]] = []
+                for item in items:
+                    f_l = item.get("from_line")
+                    t_l = item.get("to_line")
+                    if isinstance(f_l, int) and isinstance(t_l, int) and t_l >= f_l:
+                        parsed_ranges.append((f_l, t_l))
+
+                nested_triggers: list[dict] = []
+                if include_nested:
+                    try:
+                        cfg_msg_id = "automations_parse_cfg_1"
+                        await ws.send(json.dumps({
+                            "command": "devices/get_config",
+                            "message_id": cfg_msg_id,
+                            "args": {"configuration": cfg_clean}
+                        }))
+                        deadline = asyncio.get_running_loop().time() + 10.0
+                        while True:
+                            rem = deadline - asyncio.get_running_loop().time()
+                            if rem <= 0:
+                                break
+                            c_data = json.loads(await asyncio.wait_for(ws.recv(), timeout=rem))
+                            if c_data.get("message_id") != cfg_msg_id:
+                                continue
+                            if not c_data.get("error_code"):
+                                c_res = c_data.get("result", {})
+                                raw_cfg = c_res.get("content", "") if isinstance(c_res, dict) else str(c_res)
+                                if isinstance(raw_cfg, str) and raw_cfg:
+                                    nested_triggers = _scan_nested_yaml_triggers(raw_cfg, parsed_ranges)
+                            break
+                    except Exception as scan_err:
+                        logger.warning(f"manage_automations(parse): не удалось просканировать вложенные триггеры {cfg_clean}: {scan_err}")
+
+                if not items and not nested_triggers:
                     return f"В конфигурации `{cfg_clean}` не обнаружено объявленных блоков автоматизаций."
 
-                output = [f"### ⚡ Автоматизации устройства `{cfg_clean}` (найдено: {len(items)}):\n"]
-                for i, item in enumerate(items, 1):
-                    lbl = item.get("label", "Автоматизация")
-                    loc = item.get("location", {})
-                    f_line = item.get("from_line", "?")
-                    t_line = item.get("to_line", "?")
-                    auto = item.get("automation", {})
-                    trig_id = auto.get("trigger_id", "N/A")
-                    actions_list = auto.get("actions", [])
-                    raw_yaml = item.get("raw_yaml", "").strip()
+                output: list[str] = []
+                if items:
+                    output.append(f"### ⚡ Автоматизации устройства `{cfg_clean}` (найдено: {len(items)}):\n")
+                    for i, item in enumerate(items, 1):
+                        lbl = item.get("label", "Автоматизация")
+                        loc = item.get("location", {})
+                        f_line = item.get("from_line", "?")
+                        t_line = item.get("to_line", "?")
+                        auto = item.get("automation", {})
+                        trig_id = auto.get("trigger_id", "N/A")
+                        actions_list = auto.get("actions", [])
+                        raw_yaml = item.get("raw_yaml", "").strip()
 
-                    output.append(f"#### {i}. {lbl} (строки {f_line}-{t_line}):")
-                    output.append(f"- **Компонент:** `{loc.get('component_id', 'N/A')}` (триггер: `{loc.get('trigger', 'N/A')}`, kind: `{loc.get('kind', 'N/A')}`)")
-                    output.append(f"- **Тип триггера:** `{trig_id}`")
-                    output.append(f"- **Количество действий:** {len(actions_list)}")
-                    if actions_list:
-                        for a in actions_list:
-                            output.append(f"  - `{a.get('action_id', 'N/A')}`: {a.get('params', {})}")
-                    if raw_yaml:
-                        output.append(f"\n```yaml\n{raw_yaml}\n```\n")
+                        output.append(f"#### {i}. {lbl} (строки {f_line}-{t_line}):")
+                        output.append(f"- **Компонент:** `{loc.get('component_id', 'N/A')}` (триггер: `{loc.get('trigger', 'N/A')}`, kind: `{loc.get('kind', 'N/A')}`)")
+                        output.append(f"- **Тип триггера:** `{trig_id}`")
+                        output.append(f"- **Количество действий:** {len(actions_list)}")
+                        if actions_list:
+                            for a in actions_list:
+                                output.append(f"  - `{a.get('action_id', 'N/A')}`: {a.get('params', {})}")
+                        if raw_yaml:
+                            output.append(f"\n```yaml\n{raw_yaml}\n```\n")
+                else:
+                    output.append(f"В конфигурации `{cfg_clean}` нативный парсер AST (`automations/parse`) не вернул блоков автоматизаций.\n")
+
+                if nested_triggers:
+                    output.append(
+                        f"### ⚠️ Дополнительные вложенные триггеры "
+                        f"(не распознанные нативным AST `automations/parse`, найдено: {len(nested_triggers)}):\n"
+                    )
+                    for idx, nt in enumerate(nested_triggers, 1):
+                        output.append(f"#### {idx}. `{nt['path']}` (строки {nt['from_line']}-{nt['to_line']}):")
+                        output.append(f"```yaml\n{nt['raw_yaml']}\n```\n")
+                    output.append(
+                        "💡 *Эти sub-entity блоки не поддерживаются нативным `automations/upsert` / `delete` — "
+                        "для их редактирования используйте `manage_device_config(action='edit')`.*"
+                    )
 
                 return "\n".join(output)
 
@@ -4150,12 +4619,53 @@ async def manage_automations(
         return error_msg
 
 
+def _probe_binary_http_metadata(download_url: str, timeout: float = 10.0) -> tuple[int | None, str]:
+    """
+    Легковесный запрос HTTP-заголовков бинарного артефакта без скачивания тела файла.
+    Сначала пробует HEAD; при HTTP 405/501 или отсутствии Content-Length открывает GET
+    и закрывает соединение сразу после чтения заголовков.
+    Возвращает кортеж (size_bytes | None, last_modified).
+    """
+    def _parse_headers(headers) -> tuple[int | None, str]:
+        cl_raw = headers.get("Content-Length") if headers else None
+        lm_raw = str(headers.get("Last-Modified") or "").strip() if headers else ""
+        size_val: int | None = None
+        if cl_raw is not None:
+            try:
+                parsed = int(str(cl_raw).strip())
+                if parsed >= 0:
+                    size_val = parsed
+            except ValueError:
+                size_val = None
+        return size_val, lm_raw
+
+    try:
+        req = urllib.request.Request(download_url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            size_val, lm_raw = _parse_headers(resp.headers)
+            if size_val is not None:
+                return size_val, lm_raw
+    except urllib.error.HTTPError as e:
+        if e.code not in (405, 501):
+            return None, ""
+    except Exception:
+        return None, ""
+
+    try:
+        req_get = urllib.request.Request(download_url, method="GET")
+        with urllib.request.urlopen(req_get, timeout=timeout) as resp:
+            return _parse_headers(resp.headers)
+    except Exception:
+        return None, ""
+
+
 @mcp.tool()
 async def get_firmware_binaries(
     configuration: str,
     action: str = "list",
     file: str = "",
     save_path: str = "",
+    include_metadata: bool = True,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT
 ) -> str:
@@ -4167,18 +4677,20 @@ async def get_firmware_binaries(
 
     Параметр action поддерживает:
       - "list"     — получение списка всех доступных скомпилированных артефактов на диске (firmware/get_binaries).
+                     При include_metadata=True дополнительно запрашивает размер в байтах, MD5 и Last-Modified.
       - "token"    — генерация одноразового токена и ссылки для скачивания конкретного файла (firmware/download_token).
                      Требует: file (например 'firmware.factory.bin' или 'firmware.ota.bin').
       - "download" — скачивание бинарного файла через HTTP эндпоинт (/api/firmware/download) и сохранение в save_path.
                      Требует: file. Если save_path не указан, файл сохраняется в текущую директорию под оригинальным именем.
 
     Параметры:
-      - configuration: имя YAML-файла устройства (например "test.yaml")
-      - action:        режим работы ("list", "token", "download", по умолчанию "list")
-      - file:          имя целевого файла артефакта (например "firmware.factory.bin", "firmware.ota.bin", "firmware.elf")
-      - save_path:     локальный путь для сохранения бинарника при action="download" (опционально)
-      - host:          хост сервера ESPHome
-      - port:          сетевой порт WebSocket/HTTP API ESPHome
+      - configuration:    имя YAML-файла устройства (например "test.yaml")
+      - action:           режим работы ("list", "token", "download", по умолчанию "list")
+      - file:             имя целевого файла артефакта (например "firmware.factory.bin", "firmware.ota.bin", "firmware.elf")
+      - save_path:        локальный путь для сохранения бинарника при action="download" (опционально)
+      - include_metadata: в action="list" дополнять артефакты размером, MD5 и датой модификации (по умолчанию True)
+      - host:             хост сервера ESPHome
+      - port:             сетевой порт WebSocket/HTTP API ESPHome
     """
     if not configuration or not configuration.strip():
         return "Ошибка: параметр 'configuration' обязателен для работы с артефактами прошивки."
@@ -4220,12 +4732,67 @@ async def get_firmware_binaries(
                     return f"📦 Для устройства `{cfg_clean}` не найдено скомпилированных бинарных файлов на диске. Сначала выполните компиляцию (`compile_firmware`)."
 
                 output = [f"### 📦 Скомпилированные артефакты прошивки для `{cfg_clean}` ({len(items)} шт.):\n"]
-                for it in items:
+                for idx, it in enumerate(items):
                     f_name = it.get("file", "")
                     title = it.get("title", "")
                     b_type = it.get("type", "bin")
                     desc = it.get("description", "")
+
+                    raw_size = it.get("size") if it.get("size") is not None else it.get("size_bytes")
+                    size_bytes: int | None = None
+                    if raw_size is not None:
+                        try:
+                            size_bytes = int(raw_size)
+                        except (TypeError, ValueError):
+                            size_bytes = None
+                    md5_val = str(it.get("md5") or "").strip()
+                    modified_str = str(it.get("mtime") or it.get("modified_at") or "").strip()
+
+                    if include_metadata and size_bytes is None and f_name:
+                        try:
+                            meta_id = f"binaries_meta_{idx}"
+                            await ws.send(json.dumps({
+                                "command": "firmware/download_token",
+                                "message_id": meta_id,
+                                "args": {"configuration": cfg_clean, "file": f_name}
+                            }))
+                            deadline = asyncio.get_running_loop().time() + 10.0
+                            tok_res = {}
+                            while True:
+                                rem = deadline - asyncio.get_running_loop().time()
+                                if rem <= 0:
+                                    break
+                                t_data = json.loads(await asyncio.wait_for(ws.recv(), timeout=rem))
+                                if t_data.get("message_id") != meta_id:
+                                    continue
+                                if not t_data.get("error_code"):
+                                    tok_res = t_data.get("result", {}) or {}
+                                break
+                            tok = str(tok_res.get("token") or "").strip()
+                            if not md5_val:
+                                md5_val = str(tok_res.get("md5") or "").strip()
+                            if tok:
+                                probed_size, probed_lm = await asyncio.to_thread(
+                                    _probe_binary_http_metadata,
+                                    f"{http_base}/api/firmware/download?token={tok}"
+                                )
+                                if probed_size is not None:
+                                    size_bytes = probed_size
+                                if probed_lm and not modified_str:
+                                    modified_str = probed_lm
+                        except Exception as meta_err:
+                            logger.warning(f"get_firmware_binaries(list): не удалось получить метаданные {f_name}: {meta_err}")
+
                     output.append(f"- **`{f_name}`** (тип: `{b_type}`): **{title}**")
+                    meta_parts: list[str] = []
+                    if isinstance(size_bytes, int) and size_bytes >= 0:
+                        meta_parts.append(f"Размер: **{size_bytes:,} байт** ({_format_bytes(size_bytes)})")
+                    if md5_val:
+                        meta_parts.append(f"MD5: `{md5_val}`")
+                    if modified_str:
+                        meta_parts.append(f"Обновлён: {modified_str}")
+                    if meta_parts:
+                        output.append("  " + " | ".join(meta_parts))
                     if desc:
                         output.append(f"  *{desc}*")
 
@@ -4821,8 +5388,13 @@ async def authenticate_esphome(
             first_msg_raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
             first_msg = json.loads(first_msg_raw)
 
-            if action == "login" and not first_msg.get("requires_auth"):
-                return f"ℹ️ ESPHome на {host}:{p} не требует аутентификации (requires_auth=false). Вход не нужен."
+            if not first_msg.get("requires_auth"):
+                if action == "login":
+                    return f"ℹ️ ESPHome на {host}:{p} не требует аутентификации (requires_auth=false). Вход не нужен."
+                if action == "refresh":
+                    return f"ℹ️ Аутентификация на ESPHome ({host}:{p}) отключена (requires_auth=false) — продление токена сессии не требуется."
+                if action == "logout":
+                    return f"ℹ️ Аутентификация на ESPHome ({host}:{p}) отключена (requires_auth=false) — активной защищённой сессии нет."
 
             if action == "login":
                 args: dict = {"token": token} if token else {"username": username, "password": password}
@@ -4886,7 +5458,12 @@ async def authenticate_esphome(
 # РАЗДЕЛ: ДИНАМИЧЕСКИЕ И КОНТЕКСТНЫЕ РЕСУРСЫ MCP (MCP Resources, Фаза 4.1)
 # ==============================================================================
 
-@mcp.resource("esphome://devices", name="devices_registry", description="Актуальный реестр всех сконфигурированных устройств ESPHome и их статусов", mime_type="application/json")
+@mcp.resource(
+    "esphome://devices",
+    name="devices_registry",
+    description="Актуальный реестр всех сконфигурированных устройств ESPHome и их статусов (шаблоны URI через resources/templates/list: esphome://configs/{configuration}, esphome://components/{component_id}, esphome://boards/{board_id})",
+    mime_type="application/json"
+)
 async def resource_devices() -> str:
     """
     Ресурс: Список всех устройств ESPHome с их IP-адресами, статусом онлайн/офлайн и версиями.
@@ -4958,7 +5535,12 @@ async def resource_devices() -> str:
 
                 return json.dumps({
                     "total": len(structured),
-                    "devices": structured
+                    "devices": structured,
+                    "resource_templates": [
+                        "esphome://configs/{configuration}",
+                        "esphome://components/{component_id}",
+                        "esphome://boards/{board_id}"
+                    ]
                 }, indent=2, ensure_ascii=False)
 
     except Exception as e:
@@ -5969,6 +6551,188 @@ async def flash_canary_ota(
     )
 
 
+def _normalize_rel_posix_path(path: str) -> str:
+    """Нормализует относительный POSIX-путь пакета (без лишних слешей и сегментов '.')."""
+    raw = (path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    norm = posixpath.normpath(raw)
+    if norm == ".":
+        return ""
+    return norm
+
+
+def _is_external_package_path(path: str) -> bool:
+    """Возвращает True, если путь выходит за пределы config_dir (../ или абсолютный путь)."""
+    norm = _normalize_rel_posix_path(path)
+    return norm == ".." or norm.startswith("../") or norm.startswith("/")
+
+
+async def _collect_external_packages_via_ws(ws) -> dict[str, list[str]]:
+    """
+    Собирает внешние package-файлы (вне config_dir, например ../packages/*.yaml)
+    через WebSocket-граф зависимостей devices/list + files/dependencies.
+    Возвращает словарь {normalized_path: [sorted_configurations]}.
+    """
+    ext_map: dict[str, set[str]] = {}
+    list_id = "pkg_ext_devs_1"
+    await ws.send(json.dumps({"command": "devices/list", "message_id": list_id, "args": {}}))
+
+    configs: list[str] = []
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while True:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0:
+            break
+        data = json.loads(await asyncio.wait_for(ws.recv(), timeout=rem))
+        if data.get("message_id") != list_id:
+            continue
+        if data.get("error_code") or data.get("type") == "error":
+            return {}
+        res = data.get("result", {})
+        devs = (
+            res.get("configured", res.get("devices", []))
+            if isinstance(res, dict)
+            else (res if isinstance(res, list) else [])
+        )
+        for dev in devs:
+            if isinstance(dev, dict) and dev.get("configuration"):
+                configs.append(str(dev["configuration"]))
+        break
+
+    for idx, cfg in enumerate(configs):
+        dep_id = f"pkg_ext_dep_{idx}"
+        try:
+            await ws.send(json.dumps({
+                "command": "files/dependencies",
+                "message_id": dep_id,
+                "args": {"configuration": cfg}
+            }))
+            dep_deadline = asyncio.get_running_loop().time() + 5.0
+            while True:
+                rem = dep_deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    break
+                d_data = json.loads(await asyncio.wait_for(ws.recv(), timeout=rem))
+                if d_data.get("message_id") != dep_id:
+                    continue
+                if d_data.get("error_code") or d_data.get("type") == "error":
+                    break
+                d_res = d_data.get("result", {}) or {}
+                files = d_res.get("files", []) if isinstance(d_res, dict) else []
+                for f_item in files:
+                    norm_f = _normalize_rel_posix_path(str(f_item))
+                    if norm_f and _is_external_package_path(norm_f):
+                        ext_map.setdefault(norm_f, set()).add(cfg)
+                break
+        except Exception:
+            continue
+
+    return {k: sorted(v) for k, v in sorted(ext_map.items())}
+
+
+def _cleanup_empty_package_dirs(
+    pkg_rel_path: str,
+    host: str,
+    config_dir_override: str = ""
+) -> tuple[list[str], str]:
+    """
+    Безопасно удаляет опустевшие родительские подпапки после files/delete.
+    Работает только для локального хоста (или при явном config_dir_override для тестов),
+    строго внутри config_dir, не затрагивая devices/, archive/ и скрытые директории.
+    Возвращает кортеж (удалённые_относительные_пути, код_статуса).
+    """
+    if not config_dir_override:
+        host_clean = (host or "").strip().lower()
+        if host_clean not in ("localhost", "127.0.0.1", "::1"):
+            return ([], "remote_host")
+
+    config_dir = config_dir_override
+    if not config_dir:
+        repo_info = find_git_repo()
+        if not repo_info:
+            return ([], "config_dir_not_found")
+        repo_root, prefix = repo_info
+        config_dir = os.path.join(repo_root, prefix) if prefix else repo_root
+
+    if not config_dir or not os.path.isdir(config_dir):
+        return ([], "config_dir_not_found")
+
+    norm_pkg = _normalize_rel_posix_path(pkg_rel_path)
+    parent_rel = posixpath.dirname(norm_pkg)
+    if not parent_rel or parent_rel == "." or _is_external_package_path(parent_rel):
+        return ([], "outside_or_root")
+
+    config_real = os.path.realpath(config_dir)
+    cur_dir = os.path.realpath(os.path.join(config_real, parent_rel))
+
+    try:
+        if os.path.commonpath([config_real, cur_dir]) != config_real:
+            return ([], "outside_or_root")
+    except ValueError:
+        return ([], "outside_or_root")
+
+    removed: list[str] = []
+    protected_top = {"devices", "archive"}
+
+    while cur_dir != config_real:
+        rel_cur = os.path.relpath(cur_dir, config_real).replace(os.sep, "/")
+        top_segment = rel_cur.split("/", 1)[0]
+        base_name = os.path.basename(cur_dir)
+        if top_segment in protected_top or base_name.startswith("."):
+            break
+        if not os.path.isdir(cur_dir):
+            break
+        try:
+            if os.listdir(cur_dir):
+                break
+            os.rmdir(cur_dir)
+            removed.append(rel_cur)
+        except OSError:
+            break
+        cur_dir = os.path.dirname(cur_dir)
+
+    return (removed, "ok")
+
+
+def _format_external_usage_fallback(norm_path: str, ext_map: dict[str, list[str]]) -> str:
+    """Форматирует результат обратного поиска внешнего пакета по графу files/dependencies."""
+    matched_keys: list[str] = []
+    used_by_set: set[str] = set()
+
+    if norm_path in ext_map:
+        matched_keys.append(norm_path)
+        used_by_set.update(ext_map[norm_path])
+    else:
+        # Device Builder API возвращает абсолютные пути внешних пакетов в files/dependencies,
+        # поэтому для относительных запросов вида ../packages/foo.yaml ищем совпадение по суффиксу пути.
+        suffix = norm_path
+        while suffix.startswith("../"):
+            suffix = suffix[3:]
+        suffix = suffix.lstrip("/")
+        if suffix:
+            for key, devs in ext_map.items():
+                if key == suffix or key.endswith(f"/{suffix}"):
+                    matched_keys.append(key)
+                    used_by_set.update(devs)
+
+    used_by = sorted(used_by_set)
+    resolved_line = ""
+    if matched_keys and matched_keys != [norm_path]:
+        resolved_line = f"- **Сопоставленные пути в `files/dependencies`:** " + ", ".join(f"`{k}`" for k in matched_keys) + "\n"
+
+    out = [
+        f"### 🔗 Использование внешнего файла `{norm_path}` (через граф `files/dependencies`):\n",
+        resolved_line.rstrip("\n"),
+        f"- **Используется устройствами (`used_by`, {len(used_by)}):** "
+        + (", ".join(f"`{x}`" for x in used_by) if used_by else "нет"),
+        "\nℹ️ *Нативная команда `files/usage` Device Builder ограничена каталогом `config_dir` "
+        "и отклоняет пути вне него (`../`), поэтому выполнен fallback по графу `files/dependencies` "
+        "конфигурированных устройств (поля `referenced_by`, `rewritable`, `unreadable` недоступны).*",
+    ]
+    return "\n".join(line for line in out if line != "")
+
+
 @mcp.tool()
 async def manage_package_files(
     action: str,
@@ -5977,6 +6741,8 @@ async def manage_package_files(
     content: str = "",
     configuration: str = "",
     skip: list[str] | None = None,
+    include_external: bool = True,
+    cleanup_empty_dirs: bool = False,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT
 ) -> str:
@@ -5984,26 +6750,34 @@ async def manage_package_files(
     Инструмент 29 (API 2026.12): Управление package-YAML файлами в подпапках и графом зависимостей (files/*).
 
     Параметр action поддерживает:
-      - "list"         — список всех package-файлов в подпапках (files/list_packages)
+      - "list"         — список всех package-файлов в подпапках (files/list_packages);
+                         при include_external=True дополнительно агрегирует внешние пакеты (`../packages/*.yaml`),
+                         подключённые устройствами через граф `files/dependencies`.
       - "create"       — создание нового package-файла (files/create, требует path и content)
-      - "delete"       — удаление package-файла с записью в историю версий (files/delete, требует path)
+      - "delete"       — удаление package-файла с записью в историю версий (files/delete, требует path);
+                         при cleanup_empty_dirs=True на localhost безопасно удаляет опустевшие подпапки внутри config_dir.
       - "rename"       — переименование пакета в той же папке с автообновлением !include (files/rename, требует path, new_path, опц. skip)
-      - "usage"        — обратный граф использования: какие устройства и файлы ссылаются на пакет (files/usage, требует path)
+      - "usage"        — обратный граф использования: какие устройства и файлы ссылаются на пакет (files/usage, требует path);
+                         для путей вне config_dir (`../...`) автоматически использует fallback через `files/dependencies`.
       - "dependencies" — прямой граф зависимостей устройства (files/dependencies, требует configuration)
 
     Ограничения ESPHome API:
-      - Пакеты должны располагаться в подпапках config_dir, кроме devices/, archive/, скрытых папок и файлов secrets*.yaml.
+      - Нативные команды files/* (create/delete/rename/list_packages/usage) ограничены подпапками config_dir,
+        кроме devices/, archive/, скрытых папок и файлов secrets*.yaml.
+      - Неиспользуемые внешние файлы вне config_dir через API Device Builder не обнаруживаются.
       - files/rename переименовывает файл только внутри текущей папки.
 
     Параметры:
-      - action:        действие ("list", "create", "delete", "rename", "usage", "dependencies")
-      - path:          относительный POSIX-путь пакета (например "packages/common.yaml")
-      - new_path:      новый путь в той же папке для action="rename"
-      - content:       непустое YAML-содержимое для action="create"
-      - configuration: имя конфигурации устройства для action="dependencies" (например "test.yaml")
-      - skip:          список путей-ссылок, которые нужно пропустить при переписывании !include в action="rename"
-      - host:          хост сервера ESPHome
-      - port:          сетевой порт WebSocket API ESPHome
+      - action:             действие ("list", "create", "delete", "rename", "usage", "dependencies")
+      - path:               относительный POSIX-путь пакета (например "packages/common.yaml" или "../packages/common.yaml")
+      - new_path:           новый путь в той же папке для action="rename"
+      - content:            непустое YAML-содержимое для action="create"
+      - configuration:      имя конфигурации устройства для action="dependencies" (например "test.yaml")
+      - skip:               список путей-ссылок, которые нужно пропустить при переписывании !include в action="rename"
+      - include_external:   в action="list" добавлять внешние пакеты из графа dependencies (по умолчанию True)
+      - cleanup_empty_dirs: в action="delete" удалять опустевшие подпапки внутри локального config_dir (по умолчанию False)
+      - host:               хост сервера ESPHome
+      - port:               сетевой порт WebSocket API ESPHome
     """
     action = (action or "").strip().lower()
     valid_actions = ("list", "create", "delete", "rename", "usage", "dependencies")
@@ -6060,6 +6834,12 @@ async def manage_package_files(
             if first_msg.get("requires_auth"):
                 return "Ошибка: ESPHome требует авторизацию, но MCP-сервер пока не поддерживает передачу паролей (requires_auth=true)."
 
+            # Для внешних путей (../...) сразу используем WebSocket-fallback через files/dependencies
+            if action == "usage" and _is_external_package_path(path_clean):
+                norm_ext = _normalize_rel_posix_path(path_clean)
+                ext_map = await _collect_external_packages_via_ws(ws)
+                return _format_external_usage_fallback(norm_ext, ext_map)
+
             await ws.send(json.dumps({
                 "command": command,
                 "message_id": msg_id,
@@ -6071,18 +6851,48 @@ async def manage_package_files(
                 if data.get("message_id") != msg_id:
                     continue
                 if data.get("error_code") or data.get("type") == "error":
+                    if action == "usage" and data.get("error_code") == "invalid_args":
+                        norm_ext = _normalize_rel_posix_path(path_clean)
+                        ext_map = await _collect_external_packages_via_ws(ws)
+                        suffix = norm_ext
+                        while suffix.startswith("../"):
+                            suffix = suffix[3:]
+                        suffix = suffix.lstrip("/")
+                        if norm_ext in ext_map or (suffix and any(k == suffix or k.endswith(f"/{suffix}") for k in ext_map)):
+                            return _format_external_usage_fallback(norm_ext, ext_map)
                     return format_ws_error(data, prefix=f"Ошибка команды {command}")
 
                 res = data.get("result")
 
                 if action == "list":
                     items = res if isinstance(res, list) else []
-                    if not items:
+                    ext_map: dict[str, list[str]] = {}
+                    if include_external:
+                        ext_map = await _collect_external_packages_via_ws(ws)
+
+                    if not items and not ext_map:
                         return "Package-файлы в подпапках не найдены (`files/list_packages`)."
-                    out = [f"### 📁 Package-YAML файлы ESPHome ({len(items)} шт.):\n"]
-                    for it in items:
-                        p = it.get("path", "") if isinstance(it, dict) else str(it)
-                        out.append(f"- `{p}`")
+
+                    out: list[str] = []
+                    if items:
+                        out.append(f"### 📁 Package-YAML файлы ESPHome ({len(items)} шт.):\n")
+                        for it in items:
+                            p = it.get("path", "") if isinstance(it, dict) else str(it)
+                            out.append(f"- `{p}`")
+                    else:
+                        out.append("Package-файлы внутри `config_dir` не найдены (`files/list_packages`).")
+
+                    if ext_map:
+                        out.append(
+                            f"\n### 🌐 Внешние package-файлы вне `config_dir` "
+                            f"(обнаружены через `files/dependencies`, {len(ext_map)} шт.):\n"
+                        )
+                        for ext_p, devs in ext_map.items():
+                            out.append(f"- `{ext_p}` (используется устройствами: {len(devs)})")
+                        out.append(
+                            "\nℹ️ *Неиспользуемые файлы вне `config_dir` через API Device Builder не видны; "
+                            "нативные команды `files/create`/`delete`/`rename` работают только внутри `config_dir`.*"
+                        )
                     return "\n".join(out)
 
                 elif action == "create":
@@ -6090,7 +6900,24 @@ async def manage_package_files(
                     return f"✅ Package-файл `{created_path}` успешно создан (`files/create`)."
 
                 elif action == "delete":
-                    return f"✅ Package-файл `{path_clean}` успешно удалён (`files/delete`)."
+                    msg_parts = [f"✅ Package-файл `{path_clean}` успешно удалён (`files/delete`)."]
+                    if cleanup_empty_dirs:
+                        removed_dirs, status = _cleanup_empty_package_dirs(path_clean, host)
+                        if removed_dirs:
+                            dirs_str = ", ".join(f"`{d}/`" for d in removed_dirs)
+                            msg_parts.append(f"🧹 Удалены опустевшие подпапки: {dirs_str}.")
+                        elif status == "remote_host":
+                            msg_parts.append("ℹ️ Очистка пустых подпапок пропущена (доступна только для локального сервера `localhost`).")
+                        elif status == "config_dir_not_found":
+                            msg_parts.append("ℹ️ Очистка пустых подпапок пропущена (локальный каталог `config_dir` не найден).")
+                        elif status == "outside_or_root":
+                            msg_parts.append("ℹ️ Очистка пустых подпапок пропущена (путь в корне или вне `config_dir`).")
+                    elif "/" in _normalize_rel_posix_path(path_clean):
+                        msg_parts.append(
+                            "💡 *Команда `files/delete` удаляет только файл, оставляя опустевшую подпапку. "
+                            "Для автоочистки на локальном сервере передайте `cleanup_empty_dirs=True`.*"
+                        )
+                    return "\n".join(msg_parts)
 
                 elif action == "rename":
                     res_dict = res if isinstance(res, dict) else {}

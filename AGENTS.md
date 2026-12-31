@@ -54,7 +54,8 @@ Strictly follow these rules whenever modifying [server.py](server.py):
 ### 4.1. Path Normalization (`configuration`)
 - All tools operate via WebSocket API without direct local filesystem reads.
 - The `config/` (and `./config/`) prefix in `configuration` is stripped automatically (`config/test.yaml` ➔ `test.yaml`, `config/devices/lights/desk.yaml` ➔ `devices/lights/desk.yaml`).
-- Subdirectory device configs under `devices/` (ESPHome 2026.12+) are preserved intact; package YAMLs in other subfolders are managed via `manage_package_files` (`files/*`).
+- Subdirectory device configs under `devices/` (ESPHome 2026.12+) are preserved intact; package YAMLs in other subfolders are managed via `manage_package_files` (`files/*`). Because native `files/list_packages` and `files/usage` are restricted to `config_dir`, `manage_package_files` supplements them with WebSocket `files/dependencies` aggregation for external packages (matching relative `../` paths against absolute dependency paths) and provides opt-in `cleanup_empty_dirs=True` on `localhost` for `action="delete"`.
+- In `migrate_device_config`, native `editor/migrate_config` migrations are complemented by local MCP structural rule `apply_local_yaml_migrations()` (legacy mapping `ota:` ➔ `- platform: esphome`, with warning for `safe_mode:`).
 - In batch tools (`batch_compile_and_flash`, `batch_manage_devices`), `configurations` and `label_ids` must be passed strictly as string lists (`list[str]`).
 
 ### 4.2. Event Names in Streaming Commands

@@ -16,7 +16,16 @@ from server import (
     format_ws_error,
     compute_config_sha256,
     apply_config_edits,
+    apply_local_yaml_migrations,
     filter_esphome_log_line,
+    _validate_automation_payload,
+    _scan_nested_yaml_triggers,
+    _post_flash_ota_feedback,
+    _normalize_rel_posix_path,
+    _is_external_package_path,
+    _format_external_usage_fallback,
+    _cleanup_empty_package_dirs,
+    _probe_binary_http_metadata,
     manage_package_files,
     validate_yaml,
     list_devices,
@@ -127,6 +136,10 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertEqual(sig_flash.parameters["port"].default, "OTA")
         self.assertIn("bootloader", sig_flash.parameters)
         self.assertFalse(sig_flash.parameters["bootloader"].default)
+        self.assertIn("wait_for_online", sig_flash.parameters)
+        self.assertFalse(sig_flash.parameters["wait_for_online"].default)
+        self.assertIn("online_timeout", sig_flash.parameters)
+        self.assertEqual(sig_flash.parameters["online_timeout"].default, 20)
         self.assertIn("api_port", sig_flash.parameters)
 
         sig_candf = inspect.signature(compile_and_flash)
@@ -136,6 +149,10 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertFalse(sig_candf.parameters["force_local"].default)
         self.assertIn("bootloader", sig_candf.parameters)
         self.assertFalse(sig_candf.parameters["bootloader"].default)
+        self.assertIn("wait_for_online", sig_candf.parameters)
+        self.assertFalse(sig_candf.parameters["wait_for_online"].default)
+        self.assertIn("online_timeout", sig_candf.parameters)
+        self.assertEqual(sig_candf.parameters["online_timeout"].default, 20)
         self.assertIn("api_port", sig_candf.parameters)
 
         sig_batch = inspect.signature(batch_compile_and_flash)
@@ -177,6 +194,10 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertIn("content", sig_pkg.parameters)
         self.assertIn("configuration", sig_pkg.parameters)
         self.assertIn("skip", sig_pkg.parameters)
+        self.assertIn("include_external", sig_pkg.parameters)
+        self.assertTrue(sig_pkg.parameters["include_external"].default)
+        self.assertIn("cleanup_empty_dirs", sig_pkg.parameters)
+        self.assertFalse(sig_pkg.parameters["cleanup_empty_dirs"].default)
 
         sig_board = inspect.signature(get_board_info)
         self.assertIn("variant", sig_board.parameters)
@@ -287,6 +308,8 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertEqual(sig_auto.parameters["expected"].default, None)
         self.assertIn("apply", sig_auto.parameters)
         self.assertEqual(sig_auto.parameters["apply"].default, False)
+        self.assertIn("include_nested", sig_auto.parameters)
+        self.assertTrue(sig_auto.parameters["include_nested"].default)
 
         sig_bin = inspect.signature(get_firmware_binaries)
         self.assertIn("configuration", sig_bin.parameters)
@@ -296,6 +319,8 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertEqual(sig_bin.parameters["file"].default, "")
         self.assertIn("save_path", sig_bin.parameters)
         self.assertEqual(sig_bin.parameters["save_path"].default, "")
+        self.assertIn("include_metadata", sig_bin.parameters)
+        self.assertTrue(sig_bin.parameters["include_metadata"].default)
 
         sig_rb = inspect.signature(manage_remote_build)
         self.assertIn("action", sig_rb.parameters)
@@ -972,6 +997,263 @@ switch:
         p_upgrade = prompt_safe_firmware_upgrade("test.yaml")
         self.assertNotIn('action="list_versions"', p_upgrade)
         self.assertIn('action="log"', p_upgrade)
+
+    def test_authenticate_esphome_requires_auth_false_unit(self):
+        """Проверка различия между отключённой авторизацией (requires_auth=false) и not_authenticated."""
+        from unittest.mock import patch
+
+        class _FakeWS:
+            def __init__(self, first_msg, responses=None):
+                self._first_msg = first_msg
+                self._responses = list(responses or [])
+                self.sent = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def recv(self):
+                return json.dumps(self._first_msg)
+
+            async def send(self, msg):
+                self.sent.append(json.loads(msg))
+
+            def __aiter__(self):
+                self._iter = iter(self._responses)
+                return self
+
+            async def __anext__(self):
+                try:
+                    return json.dumps(next(self._iter))
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        loop = asyncio.new_event_loop()
+        try:
+            # 1. requires_auth=False для всех трёх действий
+            for act, expected in (
+                ("login", "не требует аутентификации"),
+                ("refresh", "отключена"),
+                ("logout", "отключена"),
+            ):
+                fake_ws = _FakeWS({"requires_auth": False})
+                with patch("server.websockets.connect", return_value=fake_ws):
+                    res = loop.run_until_complete(
+                        authenticate_esphome(action=act, token="tok")
+                    )
+                self.assertIn("requires_auth=false", res)
+                self.assertIn(expected, res)
+                self.assertEqual(fake_ws.sent, [])
+
+            # 2. requires_auth=True и not_authenticated -> сообщение об ошибке аутентификации
+            fake_ws_auth = _FakeWS(
+                {"requires_auth": True},
+                [{"message_id": "auth_refresh_1", "error_code": "not_authenticated", "details": "invalid"}],
+            )
+            with patch("server.websockets.connect", return_value=fake_ws_auth):
+                res_err = loop.run_until_complete(
+                    authenticate_esphome(action="refresh", token="bad-tok")
+                )
+            self.assertIn("Ошибка аутентификации", res_err)
+        finally:
+            loop.close()
+
+    def test_mcp_resources_and_templates_exposure_unit(self):
+        """Проверка экспозиции статического ресурса и трёх шаблонных URI в FastMCP."""
+        loop = asyncio.new_event_loop()
+        try:
+            resources = loop.run_until_complete(mcp.list_resources())
+            templates = loop.run_until_complete(mcp.list_resource_templates())
+        finally:
+            loop.close()
+
+        res_uris = [str(r.uri) for r in resources]
+        tmpl_uris = [t.uriTemplate for t in templates]
+        self.assertIn("esphome://devices", res_uris)
+        self.assertIn("esphome://configs/{configuration}", tmpl_uris)
+        self.assertIn("esphome://components/{component_id}", tmpl_uris)
+        self.assertIn("esphome://boards/{board_id}", tmpl_uris)
+
+        dev_res = next(r for r in resources if str(r.uri) == "esphome://devices")
+        self.assertIn("esphome://configs/{configuration}", dev_res.description or "")
+        self.assertIn("esphome://components/{component_id}", dev_res.description or "")
+        self.assertIn("esphome://boards/{board_id}", dev_res.description or "")
+
+    def test_manage_automations_action_node_and_nested_triggers_unit(self):
+        """Проверка валидации ActionNode в upsert и сканера вложенных триггеров YAML."""
+        # 1. Корректный payload
+        ok_payload = {
+            "trigger_id": "switch.on_turn_on",
+            "trigger_params": {},
+            "actions": [{"action_id": "logger.log", "params": {"format": "ON"}, "conditions": []}],
+        }
+        self.assertIsNone(_validate_automation_payload(ok_payload))
+
+        # 2. Некорректный payload (action/id вместо action_id)
+        bad_payload = {
+            "trigger_id": "switch.on_turn_on",
+            "actions": [{"action": "logger.log", "id": "log1"}],
+        }
+        err_msg = _validate_automation_payload(bad_payload)
+        self.assertIsNotNone(err_msg)
+        self.assertIn("action_id", err_msg)
+        self.assertIn("ActionNode", err_msg)
+
+        # 3. Проверка ранней валидации внутри manage_automations(upsert)
+        loop = asyncio.new_event_loop()
+        try:
+            res = loop.run_until_complete(
+                manage_automations(
+                    action="upsert",
+                    configuration="test.yaml",
+                    component_id="relay_switch",
+                    trigger="on_turn_on",
+                    automation=bad_payload,
+                )
+            )
+            self.assertIn("action_id", res)
+        finally:
+            loop.close()
+
+        # 4. Сканер вложенных триггеров (binary_sensor -> stream_server -> connected -> on_press/on_release)
+        sample_yaml = (
+            "binary_sensor:\n"
+            "  - platform: stream_server\n"
+            "    connected:\n"
+            "      name: Connected\n"
+            "      on_press:\n"
+            "        - logger.log: \"Client connected\"\n"
+            "      on_release:\n"
+            "        - lambda: |-\n"
+            "            on_fake_inside_lambda: true\n"
+            "switch:\n"
+            "  - platform: gpio\n"
+            "    id: relay_switch\n"
+            "    on_turn_on:\n"
+            "      - logger.log: \"Already parsed\"\n"
+        )
+        # Строки 10-14 считаем уже покрытыми нативным AST
+        nested = _scan_nested_yaml_triggers(sample_yaml, parsed_ranges=[(10, 14)])
+        paths = [n["path"] for n in nested]
+        self.assertEqual(len(nested), 2, nested)
+        self.assertTrue(any("connected > on_press" in p for p in paths), paths)
+        self.assertTrue(any("connected > on_release" in p for p in paths), paths)
+        self.assertFalse(any("on_fake_inside_lambda" in p for p in paths), paths)
+        self.assertFalse(any("on_turn_on" in p for p in paths), paths)
+
+    def test_migrate_device_config_legacy_ota_unit(self):
+        """Проверка локальной миграции legacy ota:, идемпотентности и предупреждения safe_mode."""
+        # 1. Legacy ota: password:
+        legacy_ota = 'ota:\n  password: "123"\napi:\n  encryption: {}\n'
+        migrated, changes, warnings = apply_local_yaml_migrations(legacy_ota)
+        self.assertIn("ota:\n  - platform: esphome\n    password: \"123\"\n", migrated)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["scope"], "ota")
+        self.assertEqual(warnings, [])
+
+        # 2. Идемпотентность
+        migrated2, changes2, warnings2 = apply_local_yaml_migrations(migrated)
+        self.assertEqual(migrated2, migrated)
+        self.assertEqual(changes2, [])
+        self.assertEqual(warnings2, [])
+
+        # 3. ota: !include не трогается
+        inc_ota = "ota: !include packages/ota.yaml\n"
+        migrated_inc, changes_inc, _ = apply_local_yaml_migrations(inc_ota)
+        self.assertEqual(migrated_inc, inc_ota)
+        self.assertEqual(changes_inc, [])
+
+        # 4. safe_mode внутри legacy ota: вызывает предупреждение
+        sm_ota = "ota:\n  safe_mode: true\n  password: \"secret\"\n"
+        migrated_sm, changes_sm, warnings_sm = apply_local_yaml_migrations(sm_ota)
+        self.assertIn("- platform: esphome", migrated_sm)
+        self.assertEqual(len(changes_sm), 1)
+        self.assertEqual(len(warnings_sm), 1)
+        self.assertIn("safe_mode", warnings_sm[0])
+
+    def test_ota_post_flash_hint_unit(self):
+        """Проверка подсказки после OTA (без маркера 'ОШИБКА') и пропуска для serial-портов."""
+        loop = asyncio.new_event_loop()
+        try:
+            ok_res = "Статус выполнения (firmware/install): УСПЕШНО\n\nЛог процесса:\nDone"
+            # OTA с wait_for_online=False добавляет подсказку без слова ОШИБКА
+            with_hint = loop.run_until_complete(
+                _post_flash_ota_feedback(ok_res, "OTA", "localhost", 6052, "test.yaml", False, 20)
+            )
+            self.assertIn("wait_for_online=True", with_hint)
+            self.assertIn("flash_canary_ota", with_hint)
+            self.assertNotIn("ОШИБКА", with_hint)
+            self.assertNotIn("Критическая ошибка", with_hint)
+
+            # Serial-порт не получает OTA-подсказку
+            serial_res = loop.run_until_complete(
+                _post_flash_ota_feedback(ok_res, "/dev/ttyUSB0", "localhost", 6052, "test.yaml", False, 20)
+            )
+            self.assertEqual(serial_res, ok_res)
+
+            # При неуспехе подсказка не добавляется
+            err_res = "Статус выполнения (firmware/upload): ОШИБКА (failed)\n\nЛог процесса:\nTimeout"
+            err_out = loop.run_until_complete(
+                _post_flash_ota_feedback(err_res, "OTA", "localhost", 6052, "test.yaml", False, 20)
+            )
+            self.assertEqual(err_out, err_res)
+        finally:
+            loop.close()
+
+    def test_manage_package_files_external_and_cleanup_unit(self):
+        """Проверка нормализации внешних путей и безопасной очистки пустых подпапок."""
+        import tempfile
+
+        self.assertEqual(_normalize_rel_posix_path("../packages\\common.yaml"), "../packages/common.yaml")
+        self.assertTrue(_is_external_package_path("../packages/common.yaml"))
+        self.assertTrue(_is_external_package_path("/abs/path.yaml"))
+        self.assertFalse(_is_external_package_path("packages/common.yaml"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Пустая подпапка mcp_smoke_pkg/nested удаляется каскадно
+            nested_dir = os.path.join(tmpdir, "mcp_smoke_pkg", "nested")
+            os.makedirs(nested_dir)
+            removed, status = _cleanup_empty_package_dirs("mcp_smoke_pkg/nested/tmp.yaml", "localhost", config_dir_override=tmpdir)
+            self.assertEqual(status, "ok")
+            self.assertEqual(removed, ["mcp_smoke_pkg/nested", "mcp_smoke_pkg"])
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "mcp_smoke_pkg")))
+
+            # 2. Защищённая подпапка devices/ не удаляется
+            dev_sub = os.path.join(tmpdir, "devices", "empty")
+            os.makedirs(dev_sub)
+            removed_dev, _ = _cleanup_empty_package_dirs("devices/empty/a.yaml", "localhost", config_dir_override=tmpdir)
+            self.assertEqual(removed_dev, [])
+            self.assertTrue(os.path.isdir(dev_sub))
+
+            # 3. Защищённая подпапка archive/ не удаляется
+            arc_sub = os.path.join(tmpdir, "archive")
+            os.makedirs(arc_sub)
+            removed_arc, _ = _cleanup_empty_package_dirs("archive/a.yaml", "localhost", config_dir_override=tmpdir)
+            self.assertEqual(removed_arc, [])
+            self.assertTrue(os.path.isdir(arc_sub))
+
+            # 4. Непустая подпапка не удаляется
+            non_empty = os.path.join(tmpdir, "shared_pkg")
+            os.makedirs(non_empty)
+            with open(os.path.join(non_empty, "keep.yaml"), "w", encoding="utf-8") as f:
+                f.write("esphome:\n")
+            removed_ne, _ = _cleanup_empty_package_dirs("shared_pkg/deleted.yaml", "localhost", config_dir_override=tmpdir)
+            self.assertEqual(removed_ne, [])
+            self.assertTrue(os.path.isdir(non_empty))
+
+        # 5. Удалённый хост -> отказ без обращения к локальной ФС
+        removed_remote, st_remote = _cleanup_empty_package_dirs("pkg/a.yaml", "192.168.1.50")
+        self.assertEqual(removed_remote, [])
+        self.assertEqual(st_remote, "remote_host")
+
+        # 6. Сопоставление относительного ../packages/... с абсолютным путём в files/dependencies
+        ext_map = {"/repo/esphome/packages/common.yaml": ["test.yaml", "node2.yaml"]}
+        usage_out = _format_external_usage_fallback("../packages/common.yaml", ext_map)
+        self.assertIn("used_by`, 2", usage_out)
+        self.assertIn("test.yaml", usage_out)
+        self.assertIn("node2.yaml", usage_out)
 
 
 class TestMCPServerIntegration(unittest.IsolatedAsyncioTestCase):
@@ -1779,12 +2061,12 @@ class TestMCPServerIntegration(unittest.IsolatedAsyncioTestCase):
 
         # 2. logout
         res_logout = await authenticate_esphome(action="logout")
-        self.assertIn("auth/logout", res_logout)
+        self.assertTrue("auth/logout" in res_logout or "requires_auth=false" in res_logout, res_logout)
         print("  - authenticate_esphome (action='logout'): команда выполнена")
 
-        # 3. refresh (на незащищенном сервере без сессии возвращает ошибку или ответ)
+        # 3. refresh (при отключённой авторизации явно сообщает requires_auth=false)
         res_refresh = await authenticate_esphome(action="refresh")
-        self.assertTrue("auth/refresh" in res_refresh or "Ошибка" in res_refresh)
+        self.assertTrue("auth/refresh" in res_refresh or "requires_auth=false" in res_refresh or "Ошибка" in res_refresh, res_refresh)
         print("  - authenticate_esphome (action='refresh'): команда выполнена")
 
     async def test_manage_remote_build_extended_actions(self):
