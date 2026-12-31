@@ -1,6 +1,6 @@
 # ESPHome Local MCP Server
 
-[![Version](https://img.shields.io/badge/version-1.18.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.19.0-blue.svg)](CHANGELOG.md)
 [![SemVer 2.0.0](https://img.shields.io/badge/SemVer-2.0.0-green.svg)](https://semver.org/)
 [![Documentation](https://img.shields.io/badge/docs-API.md-orange.svg)](https://github.com/esphome/device-builder/blob/main/docs/API.md)
 
@@ -26,16 +26,17 @@
 - **Умная обработка логов:** Очищает вывод ESPHome от ANSI-цветовых кодов для обеспечения чистого и читаемого ответа для LLM, поддерживает подавление фонового шума сенсоров (`no_states`).
 - **Двухшаговый трекинг задач:** Корректно подписывается на задачи компиляции и прошивки (`firmware/follow_job`) и дожидается их завершения (событие `result`).
 - **Работа исключительно через API:** Вся информация о конфигурациях передается строго через WebSocket API ESPHome Device Builder без доступа к локальным файлам хоста.
-- **Нормализация путей:** Поддерживает два формата параметра `configuration`:
+- **Нормализация путей:** Поддерживает форматы параметра `configuration`:
   - `mcp-test.yaml` — имя конфигурации в ESPHome API
   - `config/mcp-test.yaml` — автоматически обрезает префикс `config/`
+  - `devices/lights/desk.yaml` — конфигурации в подкаталоге `devices/` (API 2026.12)
 - **Гибкая OTA и Serial-прошивка:** Инструменты установки по умолчанию используют `port: "OTA"` для сетевой прошивки «по воздуху», а также поддерживают передачу явного IP-адреса/hostname или Serial-порта (`/dev/ttyUSB0`).
 - **Проверка авторизации:** Сервер корректно определяет флаг `requires_auth` и предупредит агента, если ESPHome защищён паролем.
 - **Семантическое версионирование (SemVer):** Встроенное отслеживание версий, журнал изменений [`CHANGELOG.md`](CHANGELOG.md) и инструмент `get_server_version`.
 
 ## 🛠 Доступные MCP Инструменты
 
-Сервер предоставляет **29 инструментов** для AI-агентов, разбитых на 4 группы. Каждая команда поддерживает опциональное переопределение `host` и `port` (`api_port`).
+Сервер предоставляет **30 инструментов** для AI-агентов, разбитых на 4 группы. Каждая команда поддерживает опциональное переопределение `host` и `port` (`api_port`).
 
 ---
 
@@ -55,8 +56,8 @@
 
 | # | Инструмент | API-команда | Описание |
 |---|-----------|-------------|----------|
-| 6 | `list_devices(host, port)` | `devices/list` | Список всех устройств с IP-адресами, статусами (online/offline), версиями прошивки и флагами незакомпилированных изменений |
-| 7 | `stream_device_logs(configuration, port, duration_seconds, lines_count, no_states, host, api_port)` | `devices/logs` | Чтение runtime-логов работы устройства по OTA или Serial в реальном времени с опцией фильтрации шума состояний (`no_states`) |
+| 6 | `list_devices(host, port)` | `devices/list` | Список всех устройств (вкл. подкаталог `devices/` и `load_error`) с IP-адресами, статусами (online/offline), Signed OTA, версиями прошивки и флагами незакомпилированных изменений |
+| 7 | `stream_device_logs(configuration, port, duration_seconds, lines_count, no_states, level, tags, max_lines, host, api_port)` | `devices/logs` | Чтение runtime-логов работы устройства по OTA или Serial в реальном времени с фильтрацией шума состояний (`no_states`), уровня (`level`), тегов (`tags`) и лимитом `max_lines` |
 | 8 | `decode_crash_backtrace(configuration, lines, host, port)` | `devices/decode_backtrace` | Расшифровка C++ стектрейсов/дампов паники устройства с помощью `addr2line` и ELF-символов сборки |
 | 9 | `search_yaml_configs(query, context_lines, case_sensitive, host, port)` | `yaml/search` | Полнотекстовый поиск подстроки по всем YAML-конфигурациям ESPHome с выводом контекстных строк |
 | 10 | `troubleshoot_device(configuration, action, host, port)` | `devices/troubleshoot`, `devices/get_states` | Глубокая сетевая диагностика доступности узла (DNS resolve, mDNS/Zeroconf анонсы, ICMP Ping с замером RTT в мс) и получение матрицы онлайн/офлайн состояний |
@@ -68,16 +69,17 @@
 
 | # | Инструмент | API-команды | Описание |
 |---|-----------|-------------|----------|
-| 12 | `manage_device_config(action, configuration, content, new_name, new_friendly_name, board_id, friendly_name, comment, ssid, psk, config_only, overwrite, allow_wipe, fields, sub_entities, expected, apply, project_name, ignore_device, host, port)` | `devices/get_config`, `devices/update_config`, `devices/create`, `devices/rename`, `devices/edit_friendly_name`, `devices/delete`, `devices/get_encryption_key`, `devices/add_component`, `devices/update`, `devices/import`, `devices/ignore` | Управление YAML и реестром: CRUD, создание по шаблону платы, точечное обновление `friendly_name` в YAML (`action="edit_friendly_name"`), переименование с `new_friendly_name`, ключ шифрования (`action="key"`), вставка компонентов (`action="add_component"` dry-run/apply), CAS-защита (`expected`), обновление метаданных sidecar JSON (`action="metadata"`), импорт (`action="import"`), сокрытие (`action="ignore"`) |
-| 13 | `migrate_device_config(configuration, content, apply, host, port)` | `editor/migrate_config`, `devices/get_config`, `devices/update_config` | Автоматическая миграция устаревшего YAML синтаксиса ESPHome (services ➔ actions, clk_mode ➔ clk и др.), получение patch diff и сохранение |
-| 14 | `manage_automations(action, configuration, component_id, trigger, kind, automation, expected, apply, query, host, port)` | `automations/parse`, `automations/get_available`, `automations/get_triggers`, `automations/get_actions`, `automations/get_conditions`, `automations/get_light_effects`, `automations/get_filters`, `automations/get_bodies`, `automations/upsert`, `automations/delete` | Управление AST автоматизаций ESPHome: парсинг логики, реестр компонентов, каталоги триггеров/действий/условий/световых эффектов/фильтров, паспорта (`bodies`), точечный upsert/delete блоков с оптимистичной блокировкой (`expected`) |
-| 15 | `search_components(action, query, category, platform, component_id, board_id, configuration, limit, offset, host, port)` | `components/get_components`, `components/get_component_bodies`, `components/get_categories`, `components/get_pin_registry_modes` | Каталог компонентов ESPHome (>940 записей): поиск, зависимости (I2C/SPI/UART), ограничения шин, паспорт компонента, категории, режимы пинов и список всех компонентов устройства (`action="device_components"`) |
-| 16 | `manage_secrets(action, key, value, ssid, psk, overwrite, host, port)` | `config/get_secrets`, `config/set_secret`, `config/set_wifi_credentials` | Безопасное управление секретами (`secrets.yaml`): просмотр доступных ключей, атомарная запись секретов (с защитой `overwrite=False`), настройка Wi-Fi |
-| 17 | `manage_labels(action, label_id, name, color, host, port)` | `labels/list`, `labels/create`, `labels/update`, `labels/delete` | Управление глобальным каталогом меток (тегов): создание меток с HEX-цветом (`#rrggbb`), редактирование, просмотр каталога и каскадное удаление |
-| 18 | `batch_manage_devices(action, configurations, label_ids, updates, host, port)` | `devices/archive_bulk`, `devices/delete_bulk`, `devices/set_labels_bulk` | Пакетные операции над устройствами: массовая архивация, массовое безвозвратное удаление и массовое назначение меток на группу устройств |
-| 19 | `get_host_info(action, preferences, host, port)` | `config/version`, `config/serial_ports`, `config/get_preferences`, `config/set_preferences` | Информация о хосте ESPHome: версии бэкенда/ESPHome Core, USB-Serial порты, чтение и запись настроек дашборда (`action="preferences"`, `action="set_preferences"`) |
-| 20 | `get_board_info(action, board_id, platform, variant, mcu, tag, query, limit, offset, host, port)` | `boards/get_boards`, `boards/get_board`, `boards/get_compatible_boards` | Каталог плат ESPHome: поиск по платформе, чипу (`variant`), MCU, тегам, пагинация (`offset`), полная распиновка и совместимость |
-| 21 | `manage_build_jobs(action, configuration, job_id, status_filter, host, port)` | `firmware/get_jobs`, `firmware/get_job`, `firmware/cancel`, `firmware/clean`, `firmware/reset_build_env`, `firmware/clear`, `firmware/clear_queued_update`, `firmware/analyze_memory` | Управление сборками: мониторинг задач, отмена, очистка кэша, сброс окружения, очистка истории задач (`clear`), сброс отложенных обновлений (`clear_queued`), компиляция и детальное профилирование памяти (`analyze_memory`) |
+| 12 | `manage_device_config(action, configuration, content, new_name, new_friendly_name, board_id, friendly_name, comment, ssid, psk, config_only, overwrite, allow_wipe, fields, sub_entities, expected, apply, project_name, ignore_device, with_hash, expected_hash, edits, host, port)` | `devices/get_config`, `devices/update_config`, `devices/create`, `devices/rename`, `devices/edit_friendly_name`, `devices/delete`, `devices/get_encryption_key`, `devices/add_component`, `devices/update`, `devices/import`, `devices/ignore` | Управление YAML и реестром: CRUD, `get(with_hash=True)`, точечный CAS `edit`, создание по шаблону платы, `edit_friendly_name`, переименование с `new_friendly_name`, ключ шифрования (`key`), вставка компонентов (`add_component`), CAS-защита (`expected`/`expected_hash`), метаданные (`metadata`), импорт (`import`), сокрытие (`ignore`) |
+| 13 | `manage_package_files(action, path, new_path, content, configuration, skip, host, port)` | `files/list_packages`, `files/create`, `files/delete`, `files/rename`, `files/usage`, `files/dependencies` | Управление package-YAML файлами в подпапках и графом зависимостей: список, создание, удаление, переименование с переписыванием `!include`, обратные ссылки (`usage`) и зависимости устройства (`dependencies`) |
+| 14 | `migrate_device_config(configuration, content, apply, host, port)` | `editor/migrate_config`, `devices/get_config`, `devices/update_config` | Автоматическая миграция устаревшего YAML синтаксиса ESPHome (services ➔ actions, clk_mode ➔ clk и др.), получение patch diff и сохранение |
+| 15 | `manage_automations(action, configuration, component_id, trigger, kind, automation, expected, apply, query, host, port)` | `automations/parse`, `automations/get_available`, `automations/get_triggers`, `automations/get_actions`, `automations/get_conditions`, `automations/get_light_effects`, `automations/get_filters`, `automations/get_bodies`, `automations/upsert`, `automations/delete` | Управление AST автоматизаций ESPHome: парсинг логики, реестр компонентов, каталоги триггеров/действий/условий/световых эффектов/фильтров, паспорта (`bodies`), точечный upsert/delete блоков с оптимистичной блокировкой (`expected`) |
+| 16 | `search_components(action, query, category, platform, component_id, board_id, configuration, limit, offset, host, port)` | `components/get_components`, `components/get_component_bodies`, `components/get_categories`, `components/get_pin_registry_modes` | Каталог компонентов ESPHome (>940 записей): поиск, зависимости (I2C/SPI/UART), ограничения шин, паспорт компонента, категории, режимы пинов и список всех компонентов устройства (`action="device_components"`) |
+| 17 | `manage_secrets(action, key, value, ssid, psk, overwrite, password, host, port)` | `config/get_secrets`, `config/set_secret`, `config/set_wifi_credentials` | Безопасное управление секретами (`secrets.yaml`): просмотр доступных ключей, атомарная запись секретов (с защитой `overwrite=False`), настройка Wi-Fi (`password` / алиас `psk`) |
+| 18 | `manage_labels(action, label_id, name, color, host, port)` | `labels/list`, `labels/create`, `labels/update`, `labels/delete` | Управление глобальным каталогом меток (тегов): создание меток с HEX-цветом (`#rrggbb`), редактирование, просмотр каталога и каскадное удаление |
+| 19 | `batch_manage_devices(action, configurations, label_ids, updates, host, port)` | `devices/archive_bulk`, `devices/delete_bulk`, `devices/set_labels_bulk` | Пакетные операции над устройствами: массовая архивация, массовое безвозвратное удаление и массовое назначение меток на группу устройств |
+| 20 | `get_host_info(action, preferences, host, port)` | `config/version`, `config/serial_ports`, `config/get_preferences`, `config/set_preferences`, `subscribe_events` | Информация о хосте ESPHome: версии бэкенда/ESPHome Core, USB-Serial порты, настройки дашборда (`preferences`/`set_preferences`) и использование диска (`disk_usage` из `initial_state`) |
+| 21 | `get_board_info(action, board_id, platform, variant, mcu, tag, query, limit, offset, host, port)` | `boards/get_boards`, `boards/get_board`, `boards/get_compatible_boards` | Каталог плат ESPHome: поиск по платформе, чипу (`variant`), MCU, тегам, пагинация (`offset`), полная распиновка и совместимость |
+| 22 | `manage_build_jobs(action, configuration, job_id, status_filter, host, port)` | `firmware/get_jobs`, `firmware/get_job`, `firmware/cancel`, `firmware/clean`, `firmware/reset_build_env`, `firmware/prune_build_env`, `firmware/clear`, `firmware/clear_queued_update`, `firmware/analyze_memory` | Управление сборками: мониторинг задач, отмена, очистка кэша, сброс окружения, щадящая очистка (`prune_env`, ESPHome >= 2026.12.0), очистка истории задач (`clear`), сброс отложенных обновлений (`clear_queued`), профилирование памяти (`analyze_memory`) |
 
 ---
 
@@ -85,14 +87,14 @@
 
 | # | Инструмент | API-команды | Описание |
 |---|-----------|-------------|----------|
-| 22 | `batch_compile_and_flash(configurations, action, port, force_local, bootloader, host, api_port)` | `firmware/compile_bulk`, `firmware/install_bulk` | Пакетная компиляция и/или OTA/Serial-прошивка группы устройств; поддерживает отложенные обновления (deferred install) для оффлайн-устройств, флаги `force_local` и `bootloader` |
-| 23 | `get_firmware_binaries(configuration, action, file, save_path, host, port)` | `firmware/get_binaries`, `firmware/download_token` | Инспекция артефактов прошивки (`list`), генерация одноразовых токенов скачивания (`token`) и прямое скачивание бинарников на диск хоста (`download`) через HTTP |
-| 24 | `archive_devices(action, configuration, host, port)` | `devices/archive`, `devices/unarchive`, `devices/list_archived`, `devices/delete_archived` | Мягкое удаление устройств в архив (обратимо), восстановление и просмотр архива |
-| 25 | `manage_device_labels(configuration, label_ids, host, port)` | `devices/set_labels` | Установка/удаление меток (тегов) одного конкретного устройства |
-| 26 | `manage_version_history(action, configuration, sha, sha_compare, max_count, config_dir, host, port)` | Git CLI / `devices/*` | История изменений конфигураций (Git Version History): просмотр коммитов (`log`), изменений (`diff`), содержимого ревизии (`show`), удаленных файлов (`deleted`) и безопасный откат (`restore`) через API |
-| 27 | `manage_remote_build(action, enabled, cleanup_ttl_seconds, hostname, target_port, pairing_key, peer_id, dashboard_id, pin_sha256, receiver_label, offloader_label, open_window, version_match_policy, include_local_in_pool, remote_builds_enabled, host, port)` | `remote_build/*` | Управление распределенной кластерной компиляцией: настройки, Noise XX сопряжение, окно сопряжения (`set_pairing_window`), ротация identity (`rotate_identity`), политики планировщика (`set_offloader_settings`) и управление пирами |
-| 28 | `authenticate_esphome(action, username, password, token, host, port)` | `auth/login`, `auth/logout`, `auth/refresh` | Аутентификация на защищенных ESPHome-серверах (`login`), отзыв токенов сессии (`logout`) и продление доступа (`refresh`) |
-| 29 | `get_server_version()` | internal / SSOT | Получение информации о версии MCP-сервера (SemVer), протоколе, ресурсах и промптах |
+| 23 | `batch_compile_and_flash(configurations, action, port, force_local, bootloader, host, api_port)` | `firmware/compile_bulk`, `firmware/install_bulk` | Пакетная компиляция и/или OTA/Serial-прошивка группы устройств; поддерживает отложенные обновления (deferred install) для оффлайн-устройств, флаги `force_local` и `bootloader` |
+| 24 | `get_firmware_binaries(configuration, action, file, save_path, host, port)` | `firmware/get_binaries`, `firmware/download_token` | Инспекция артефактов прошивки (`list`), генерация одноразовых токенов с `md5` (`token`) и безопасное скачивание бинарников на диск с проверкой целостности MD5 (`download`) |
+| 25 | `archive_devices(action, configuration, host, port)` | `devices/archive`, `devices/unarchive`, `devices/list_archived`, `devices/delete_archived` | Мягкое удаление устройств в архив (обратимо), восстановление и просмотр архива |
+| 26 | `manage_device_labels(configuration, label_ids, host, port)` | `devices/set_labels` | Установка/удаление меток (тегов) одного конкретного устройства |
+| 27 | `manage_version_history(action, configuration, sha, sha_compare, max_count, config_dir, host, port)` | `version_history/*` (+ fallback Git CLI) | История изменений конфигураций: нативный `version_history/*` (`list_versions`, `get_diff`, `get_version`, `list_deleted`, `restore`) с fallback на локальный Git CLI |
+| 28 | `manage_remote_build(action, enabled, cleanup_ttl_seconds, hostname, target_port, pairing_key, peer_id, dashboard_id, pin_sha256, receiver_label, offloader_label, open_window, version_match_policy, include_local_in_pool, remote_builds_enabled, host, port)` | `remote_build/*`, `subscribe_events` | Управление распределенной кластерной компиляцией: настройки, `pairings` и `analyze_memory_supported`, Noise XX сопряжение, окно сопряжения (`set_pairing_window`), ротация identity (`rotate_identity`), политики планировщика (`set_offloader_settings`) и управление пирами |
+| 29 | `authenticate_esphome(action, username, password, token, host, port)` | `auth/login`, `auth/logout`, `auth/refresh` | Аутентификация на защищенных ESPHome-серверах (`login`), отзыв токенов сессии (`logout`) и продление доступа (`refresh`) |
+| 30 | `get_server_version()` | internal / SSOT | Получение информации о версии MCP-сервера (SemVer), протоколе, ресурсах и промптах |
 
 ---
 
@@ -267,7 +269,7 @@ gemini mcp add esphome-local -- /ПОЛНЫЙ/ПУТЬ/К/ESPHomeLocalMCP/.venv/
 - **Окружение:** Python venv (`.venv/`), зависимости: `mcp`, `websockets`.
 - **Конфигурация:** Библиотека `tomllib` (стандартная в Python 3.11+) для считывания параметров IP и порта из `.env` файла.
 - **Связь с ESPHome:** Библиотека `websockets`. Запросы отправляются в виде JSON-совместимых сообщений протокола ESPHome Device Builder API (обёртка параметров в `args`, ожидание потока событий `output` и завершающего события `result`).
-- **Трёхрежимная работа с путями:** Для абсолютных путей используется временный конфиг через `devices/create`/`devices/delete`, реальное имя берётся из ответа API (ESPHome может slugify имя).
+- **Нормализация путей:** Поддерживаются имена конфигураций (`test.yaml`, `devices/lights/desk.yaml`) и относительные пути с префиксом `config/` (префикс автоматически отбрасывается). Локальные файлы хоста не читаются.
 
 ## 📝 Логирование и отладка
 
@@ -283,7 +285,7 @@ gemini mcp add esphome-local -- /ПОЛНЫЙ/ПУТЬ/К/ESPHomeLocalMCP/.venv/
 Для эффективной работы AI-ассистентов (Cursor, Antigravity, VS Code Copilot, Claude Desktop, Windsurf, Aider) в самом репозитории сервера и в пользовательских проектах ESPHome подготовлены специализированные руководства:
 
 - [**`AGENTS.md`**](AGENTS.md) — **Главные инструкции для AI-агентов в этом репозитории**: архитектура MCP-сервера, правила работы со `stdio`/`sys.stderr`, контракты WebSocket API и пайплайн релизов.
-- [**`docs/ESPHOME_AGENT_GUIDE.md`**](docs/ESPHOME_AGENT_GUIDE.md) — **Инструкция для AI-агентов по работе с устройствами ESPHome**: Золотые правила разработки, 7 типовых сценариев (создание с нуля, AST-автоматизации, сборка, расшифровка сбоев, работа с секретами) и полный справочник 29 инструментов.
+- [**`docs/ESPHOME_AGENT_GUIDE.md`**](docs/ESPHOME_AGENT_GUIDE.md) — **Инструкция для AI-агентов по работе с устройствами ESPHome**: Золотые правила разработки, 7 типовых сценариев (создание с нуля, AST-автоматизации, сборка, расшифровка сбоев, работа с секретами) и полный справочник 30 инструментов.
 - [**`docs/USER_INTEGRATION_GUIDE.md`**](docs/USER_INTEGRATION_GUIDE.md) — **Руководство пользователя по интеграции**: Пошаговые примеры подключения файла инструкций к проектам для различных AI IDE (`AGENTS.md`, `.agents/rules/`, `.cursorrules`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `CLAUDE.md`, `.windsurfrules`).
 
 ## 🗺 Дорожная карта развития (Roadmap)

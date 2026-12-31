@@ -8,7 +8,7 @@
 
 ## 📊 Текущее состояние
 
-- **Реализовано возможностей:** 29 инструментов + 4 динамических ресурса + 3 интерактивных промпта (~99.5% покрытия возможностей ESPHome Device Builder API).
+- **Реализовано возможностей:** 30 инструментов + 4 динамических ресурса + 3 интерактивных промпта (актуализировано под ESPHome `2026.12` / Device Builder `1.30.2`).
 - **Базовый стек:** Python 3.11+, FastMCP, websockets, `.env` (TOML-конфигурация).
 - **Завершенные фазы и программы:**
   - **Фаза 1 (P0):** Валидация YAML, компиляция, гибкие порты OTA/Serial, параметры `force_local`/`bootloader`, шаблоны плат, онлайн/офлайн переименование, расширенные фильтры плат и управление задачами.
@@ -17,7 +17,7 @@
   - **Фаза 4 (MCP Native):** Динамические ресурсы (`esphome://devices`, `esphome://configs/{configuration}`, `esphome://components/{component_id}`, `esphome://boards/{board_id}`) и интерактивные промпты (`new_device_wizard`, `troubleshoot_offline_device`, `safe_firmware_upgrade`).
   - **Фаза 5.1 (Hardware Intelligence, v1.16.0):** Аппаратный аудит распиновки GPIO (`validate_hardware_pinout`), проверка SPI Flash, Input-only, Strapping пинов, повторных назначений и коллизий адресов I2C шины.
   - **Фаза 5.3 (Canary Deployment & Auto-Rollback, v1.17.0):** Безопасная Canary OTA-прошивка (`flash_canary_ota`) со сторожевым мониторингом запуска (Canary Watchdog) и автоматическим откатом при Guru Meditation / Bootloop / Safe Mode.
-  - **Программа актуализации API (2026.10):** Полностью завершены **Этап 1** (v1.12.1), **Этап 2** (v1.13.0), **Этап 3** (v1.14.0) и **Этап 4** (v1.18.0) — синхронизированы все 29 инструментов с актуальной спецификацией API (включая `devices/edit_friendly_name`, `new_friendly_name` в `devices/rename`, защиту Signed OTA и инспекцию компонентов устройства `device_components`).
+  - **Программа актуализации API (2026.10–2026.12):** Полностью завершены **Этап 1** (v1.12.1), **Этап 2** (v1.13.0), **Этап 3** (v1.14.0), **Этап 4** (v1.18.0) и **Этап 5** (v1.19.0 — `files/*`, `firmware/prune_build_env`, `disk_usage`, `md5`, `load_error`/`devices/`, `pairings.analyze_memory_supported`, `no_compatible_peer`, CAS `edit`/`with_hash`, фильтры логов и фикс `set_wifi_credentials`).
 
 ---
 
@@ -49,7 +49,7 @@
 - [ ] **1.1.1. Поддержка сохранения токена в `.env` и авто-авторизации в middleware**
   - **Команды API:** `auth/login`, `ServerInfoMessage` (`requires_auth: true`).
   - **Описание:** Сейчас при `requires_auth: true` на защищенном сервере инструменты требуют явного вызова `authenticate_esphome`. Можно реализовать прозрачную авто-авторизацию: чтение токена или логина/пароля из `.env` и автоматический вызов `auth/login` при установлении каждого соединения.
-  - **Критерий приемки:** Все 27 инструментов прозрачно выполняют запросы к защищенному серверу без предварительного ручного логина.
+  - **Критерий приемки:** Все 30 инструментов прозрачно выполняют запросы к защищенному серверу без предварительного ручного логина.
 - [x] ✅ **1.1.2. Добавление команд управления сессией**
   - **Команды API:** `auth/logout`, `auth/refresh`.
   - **Инструмент:** `authenticate_esphome(action="logout"|"refresh")`.
@@ -370,9 +370,28 @@
 
 ---
 
+### 🌐 Этап 5: Актуализация API 2026.12 / Device Builder 1.30.2 (v1.19.0)
+
+- [x] ✅ **5.1. Управление package-YAML файлами (`files/*`)**
+  - **Инструмент:** `manage_package_files` (Инструмент №29; `get_server_version` стал №30).
+  - **Команды API:** `files/list_packages`, `files/create`, `files/delete`, `files/rename`, `files/usage`, `files/dependencies`.
+- [x] ✅ **5.2. Щадящая очистка сборочного окружения (`firmware/prune_build_env`)**
+  - **Инструмент:** `manage_build_jobs(action="prune_env")`.
+- [x] ✅ **5.3. Контрольная сумма `md5` при скачивании бинарников**
+  - **Инструмент:** `get_firmware_binaries(action="token"|"download")` — вывод `md5`, `asyncio.to_thread`, `os.path.basename` и проверка целостности до записи на диск.
+- [x] ✅ **5.4. Поддержка подпапок `devices/` и поля `Device.load_error`**
+  - **Инструменты/ресурсы:** `resolve_configuration`, `list_devices`, `esphome://devices`, `archive_devices`, `manage_device_labels`.
+- [x] ✅ **5.5. Мониторинг диска (`disk_usage`) и метаданные offloader (`analyze_memory_supported`, `no_compatible_peer`)**
+  - **Инструменты:** `get_host_info(action="disk_usage")`, `manage_remote_build(action="get_settings")`, `format_ws_error`.
+- [x] ✅ **5.6. Точечный CAS-редактор YAML, фильтры логов и багфиксы**
+  - **Изменения:** `manage_device_config(with_hash, expected_hash, action="edit")`, `stream_device_logs(level, tags, max_lines)`, `load_env_config` (`ssl = false`), `config/set_wifi_credentials` (`password` + алиас `psk`), обработка ошибок в `firmware/follow_job` и исправленные встроенные промпты.
+
+---
+
 ## 📈 Журнал обновлений дорожной карты
 
 | Дата | Версия | Описание изменений |
+| **2026-12-31** | `1.19.0` | **Завершен Этап 5 актуализации API (2026.12 / Device Builder 1.30.2):** добавлен инструмент `manage_package_files` (`files/*`), `manage_build_jobs(action="prune_env")`, `get_host_info(action="disk_usage")`, верификация `md5` в `get_firmware_binaries`, поддержка `devices/` и `Device.load_error`, отображение `pairings`/`analyze_memory_supported` в `manage_remote_build`, обработка `no_compatible_peer`, `with_hash`/`expected_hash`/`action="edit"` в `manage_device_config`, фильтры `level`/`tags`/`max_lines` в `stream_device_logs`. Исправлены `ssl = false`, `config/set_wifi_credentials` (`password`), пропущенные `resolve_configuration`, зависание в `follow_job`, промпты и документация. |
 | **2026-10-26** | `1.18.0` | **Завершен Этап 4 актуализации API (2026.10):** реализованы `manage_device_config(action="edit_friendly_name")` (`devices/edit_friendly_name`), параметр `new_friendly_name` в `devices/rename`, пре-чек безопасности цифровой подписи прошивки `Signed OTA` (`ota_signed` / `ota_signing_key`) в `flash_ota`, `compile_and_flash`, `flash_canary_ota` и `list_devices`, а также инспекция компонентов устройства `search_components(action="device_components")`. Исправлена локальная валидация `refs` в `manage_automations(action="docs")`. Добавлены новые модульные и интеграционные тесты. |
 | **2026-10-02** | `1.17.0` | **Завершена Фаза 5.3 (Canary OTA & Auto-Rollback):** реализован инструмент `flash_canary_ota` (Инструмент №29) для двухэтапной безопасной Canary-прошивки с baseline-снимком, сторожевым мониторингом запуска (Canary Watchdog), авто-детекцией паники ядра/WDT/бутлупа и экстренным авто-откатом (Auto-Rollback) прошивки через технологическое окно Safe Mode. Добавлены unit и интеграционные тесты. |
 | **2026-10-02** | `1.16.0` | **Завершена Фаза 5.1 (Hardware Intelligence):** реализован инструмент `validate_hardware_pinout` (Инструмент №28) для интеллектуального статического и аппаратного аудита GPIO (SPI Flash, Input-only, повторные назначения, коллизии адресов I2C, Strapping/ADC2 пины). Добавлены тесты. |

@@ -6,10 +6,10 @@ Unified reference for **ESPHome Local MCP Server** architecture, ESPHome Device 
 
 ## 1. Project Overview & Related Documentation
 
-**ESPHome Local MCP Server** is a local Python MCP (Model Context Protocol) server (`FastMCP`, `stdio` transport) providing AI agents with 29 specialized tools, 4 contextual resources, and 3 interactive prompts to manage the full ESPHome device lifecycle via WebSocket API.
+**ESPHome Local MCP Server** is a local Python MCP (Model Context Protocol) server (`FastMCP`, `stdio` transport) providing AI agents with 30 specialized tools, 4 contextual resources, and 3 interactive prompts to manage the full ESPHome device lifecycle via WebSocket API.
 
 - **Overview & Installation**: [README.md](README.md)
-- **Complete Reference (29 tools, resources & workflows)**: [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md)
+- **Complete Reference (30 tools, resources & workflows)**: [docs/ESPHOME_AGENT_GUIDE.md](docs/ESPHOME_AGENT_GUIDE.md)
 - **IDE Integration Guide (Antigravity, Cursor, Copilot, etc.)**: [docs/USER_INTEGRATION_GUIDE.md](docs/USER_INTEGRATION_GUIDE.md)
 - **Changelog & Version**: [CHANGELOG.md](CHANGELOG.md), [\_\_version\_\_.py](__version__.py)
 - **Official ESPHome Device Builder API Spec**: `https://github.com/esphome/device-builder/blob/main/docs/API.md`
@@ -36,8 +36,8 @@ Full signatures and call examples are documented in [docs/ESPHOME_AGENT_GUIDE.md
    `validate_yaml`, `compile_firmware`, `flash_ota`, `compile_and_flash`, `flash_canary_ota`.
 2. **Monitoring, Network Diagnostics & GPIO Hardware Audit (6 tools)**:
    `list_devices`, `stream_device_logs`, `decode_crash_backtrace`, `search_yaml_configs`, `troubleshoot_device`, `validate_hardware_pinout`.
-3. **YAML, Secrets, Boards, Components & Automation AST Management (10 tools)**:
-   `manage_device_config`, `migrate_device_config`, `manage_automations`, `search_components`, `manage_secrets`, `manage_labels`, `batch_manage_devices`, `get_host_info`, `get_board_info`, `manage_build_jobs`.
+3. **YAML, Packages, Secrets, Boards, Components & Automation AST Management (11 tools)**:
+   `manage_device_config`, `manage_package_files`, `migrate_device_config`, `manage_automations`, `search_components`, `manage_secrets`, `manage_labels`, `batch_manage_devices`, `get_host_info`, `get_board_info`, `manage_build_jobs`.
 4. **Batch Operations, Artifacts, Archive, Git History & Cluster Builds (8 tools)**:
    `batch_compile_and_flash`, `get_firmware_binaries`, `archive_devices`, `manage_device_labels`, `manage_version_history`, `manage_remote_build`, `authenticate_esphome`, `get_server_version`.
 5. **Contextual Resources (4 resources)**:
@@ -53,7 +53,8 @@ Strictly follow these rules whenever modifying [server.py](server.py):
 
 ### 4.1. Path Normalization (`configuration`)
 - All tools operate via WebSocket API without direct local filesystem reads.
-- The `config/` prefix in `configuration` is stripped automatically (`config/test.yaml` ➔ `test.yaml`).
+- The `config/` (and `./config/`) prefix in `configuration` is stripped automatically (`config/test.yaml` ➔ `test.yaml`, `config/devices/lights/desk.yaml` ➔ `devices/lights/desk.yaml`).
+- Subdirectory device configs under `devices/` (ESPHome 2026.12+) are preserved intact; package YAMLs in other subfolders are managed via `manage_package_files` (`files/*`).
 - In batch tools (`batch_compile_and_flash`, `batch_manage_devices`), `configurations` and `label_ids` must be passed strictly as string lists (`list[str]`).
 
 ### 4.2. Event Names in Streaming Commands
@@ -68,7 +69,7 @@ Strictly follow these rules whenever modifying [server.py](server.py):
 - Any `print()` calls in server code are **strictly forbidden** as they corrupt the MCP JSON-RPC stream on `stdout`. Use `logger` writing to `sys.stderr` only.
 
 ### 4.5. Two-Step & Streaming API Commands
-- `firmware/compile`, `firmware/upload`, `firmware/install`, `firmware/clean`, and `firmware/reset_build_env` return a `job_id`, after which they require subscription via `firmware/follow_job`.
+- `firmware/compile`, `firmware/upload`, `firmware/install`, `firmware/clean`, `firmware/reset_build_env`, and `firmware/prune_build_env` return a `job_id`, after which they require subscription via `firmware/follow_job`. Always check `error_code` / `type == "error"` inside `follow_job` loops.
 - `devices/logs` is an infinite stream; always wrap reads in `asyncio.wait_for(..., timeout)`.
 - `devices/create` may slugify the filename — always use the actual name from `result.configuration`.
 

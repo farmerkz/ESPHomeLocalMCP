@@ -7,7 +7,7 @@
 ## 🎯 Роль и зона ответственности агента
 
 Вы выступаете в роли **эксперта по разработке встроенного ПО и систем автоматизации умного дома на базе ESPHome**.
-Все операции с устройствами, файлами конфигураций, сборками и диагностикой вы выполняете через **29 специализированных инструментов, 4 контекстных ресурса и 3 интерактивных промпта ESPHome Local MCP Server**, взаимодействующих с ESPHome Device Builder API.
+Все операции с устройствами, файлами конфигураций, сборками и диагностикой вы выполняете через **30 специализированных инструментов, 4 контекстных ресурса и 3 интерактивных промпта ESPHome Local MCP Server**, взаимодействующих с ESPHome Device Builder API.
 
 ---
 
@@ -39,7 +39,7 @@
 1. **Подбор аппаратной платформы:**
    ```python
    # Поиск подходящей платы по чипу или производителю
-   get_board_info(action="search", query="esp32-c3", limit=5)
+   get_board_info(action="list", query="esp32-c3", limit=5)
    # Получение распиновки и аппаратных интерфейсов
    get_board_info(action="get", board_id="esp32-c3-devkitm-1")
    ```
@@ -110,8 +110,20 @@
        apply=True
    )
    ```
-4. **Обновление содержимого YAML с защитой от перезаписи (CAS):**
+4. **Обновление содержимого YAML с защитой от перезаписи (CAS) и точечное редактирование:**
    ```python
+   # Чтение с SHA-256 хешем
+   manage_device_config(action="get", configuration="climate-sensor.yaml", with_hash=True)
+
+   # Точечное атомарное редактирование по списку замен (CAS по expected_hash)
+   manage_device_config(
+       action="edit",
+       configuration="climate-sensor.yaml",
+       expected_hash="<sha256 из action='get' with_hash=True>",
+       edits=[{"old_text": "name: climate-sensor", "new_text": "name: bedroom-climate"}]
+   )
+
+   # Полная перезапись с проверкой текущего содержимого (expected) или expected_hash
    manage_device_config(
        action="update",
        configuration="climate-sensor.yaml",
@@ -144,13 +156,15 @@
    manage_automations(action="light_effects", query="rainbow")
    manage_automations(action="filters")
    # Получение детальных схем и паспортов сущностей
-   manage_automations(action="docs", query="light.turn_on")
+   manage_automations(action="docs", refs=[{"type": "actions", "id": "light.turn_on"}])
    ```
 3. **Точечная вставка автоматизации (Dry-Run ➔ Apply):**
    ```python
    automation_dict = {
-       "then": [
-           {"light.toggle": {"id": "main_light"}}
+       "trigger_id": "on_click",
+       "trigger_params": {},
+       "actions": [
+           {"action_id": "light.toggle", "params": {"id": "main_light"}, "conditions": []}
        ]
    }
    # Шаг А: Предпросмотр изменений (Dry-Run)
@@ -205,7 +219,9 @@
 3. **Управление очередью сборки, кэшем и профилирование памяти:**
    ```python
    # Список активных задач
-   manage_build_jobs(action="get_jobs")
+   manage_build_jobs(action="list")
+   # Щадящая очистка неиспользуемого кэша сборок (ESPHome >= 2026.12.0)
+   manage_build_jobs(action="prune_env")
    # Очистка build-кэша при ошибках линковки
    manage_build_jobs(action="clean", configuration="node-01.yaml")
    # Профилирование расхода Flash и RAM по библиотекам и компонентам
@@ -223,17 +239,24 @@
    # Общая сводка онлайн/офлайн устройств
    troubleshoot_device(action="states")
    ```
-2. **Чтение потоковых логов (с фильтрацией фонового шума состояний):**
+2. **Чтение потоковых логов (с фильтрацией фонового шума состояний, уровня и тегов):**
    ```python
-   stream_device_logs(configuration="node-01.yaml", duration_seconds=15, lines_count=50, no_states=True)
+   stream_device_logs(
+       configuration="node-01.yaml",
+       duration_seconds=15,
+       lines_count=50,
+       no_states=True,
+       level="WARN",
+       tags=["wifi", "sensor"]
+   )
    ```
 3. **Расшифровка C++ стектрейса паники (Kernel Panic / Guru Meditation):**
    ```python
-   raw_crash_log = """
-   Guru Meditation Error: Core 1 panic'ed (LoadProhibited). Exception was unhandled.
-   Backtrace: 0x40081234:0x3ffb0000 0x400d4567:0x3ffb0020
-   """
-   decode_crash_backtrace(configuration="node-01.yaml", lines=raw_crash_log)
+   raw_crash_lines = [
+       "Guru Meditation Error: Core 1 panic'ed (LoadProhibited). Exception was unhandled.",
+       "Backtrace: 0x40081234:0x3ffb0000 0x400d4567:0x3ffb0020",
+   ]
+   decode_crash_backtrace(configuration="node-01.yaml", lines=raw_crash_lines)
    ```
 
 ---
@@ -287,7 +310,7 @@
 
 ---
 
-## 🗂 Сводный справочник всех 29 MCP Инструментов
+## 🗂 Сводный справочник всех 30 MCP Инструментов
 
 | Инструмент | Категория | Ключевые аргументы | Назначение |
 |---|---|---|---|
@@ -296,28 +319,29 @@
 | `flash_ota` | Compile/Flash | `configuration, port, bootloader` | Прошивка готового бинарника (OTA/IP/Serial) с проверкой Signed OTA |
 | `compile_and_flash` | Compile/Flash | `configuration, port, force_local, bootloader` | Полный цикл сборки и прошивки с проверкой Signed OTA |
 | `flash_canary_ota` | Canary Deploy | `configuration, port, monitor_seconds, auto_rollback` | Безопасная Canary OTA-прошивка с проверкой Signed OTA, baseline-снимком, сторожевым мониторингом и авто-откатом при Bootloop |
-| `list_devices` | Monitoring | `host, port` | Список устройств, IP, статусы онлайн, Signed OTA и dirty-флаги |
-| `stream_device_logs` | Monitoring | `configuration, port, duration_seconds, lines_count, no_states` | Потоковые runtime-логи (OTA/Serial) с опцией фильтрации шума состояний |
-| `decode_crash_backtrace`| Debug | `configuration, lines` | Расшифровка C++ дампов паники и стектрейсов |
+| `list_devices` | Monitoring | `host, port` | Список устройств (вкл. `devices/` подкаталог), IP, статусы онлайн, Signed OTA, `load_error` и dirty-флаги |
+| `stream_device_logs` | Monitoring | `configuration, port, duration_seconds, lines_count, no_states, level, tags, max_lines` | Потоковые runtime-логи (OTA/Serial) с фильтрацией шума состояний, уровня и тегов |
+| `decode_crash_backtrace`| Debug | `configuration, lines` (`list[str]`) | Расшифровка C++ дампов паники и стектрейсов |
 | `search_yaml_configs` | Search | `query, context_lines, case_sensitive` | Полнотекстовый поиск подстроки по всем YAML |
 | `troubleshoot_device` | Network | `configuration, action` (`probe`, `states`) | Глубокая диагностика DNS/mDNS/ICMP RTT |
 | `validate_hardware_pinout` | Hardware Audit | `configuration, content` | Статический и аппаратный аудит GPIO: детекция конфликтов Flash/Strapping/Input-only пинов, шины I2C |
-| `manage_device_config` | YAML CRUD | `action, configuration, content, new_name, new_friendly_name, board_id, fields, expected...` | CRUD конфигураций, генерация по плате, точечное обновление имени в YAML (`edit_friendly_name`), переименование с `new_friendly_name`, ключ (`key`), вставка компонентов (`add_component`), CAS, метаданные (`metadata`), импорт (`import`), сокрытие (`ignore`) |
+| `manage_device_config` | YAML CRUD | `action, configuration, content, new_name, new_friendly_name, board_id, fields, expected, with_hash, expected_hash, edits...` | CRUD конфигураций, генерация по плате, `get(with_hash=True)`, точечный CAS `edit`, `edit_friendly_name`, переименование с `new_friendly_name`, ключ (`key`), вставка компонентов (`add_component`), метаданные (`metadata`), импорт (`import`), сокрытие (`ignore`) |
+| `manage_package_files` | Packages | `action, path, new_path, content, configuration, skip` | Управление package-YAML в подпапках (`list`, `create`, `delete`, `rename`, `usage`, `dependencies`) |
 | `migrate_device_config` | Migration | `configuration, content, apply` | Автомиграция устаревшего YAML синтаксиса |
-| `manage_automations` | AST Automations| `action, configuration, component_id, trigger, automation, expected, apply` | Парсинг и мутация автоматизаций, каталоги эффектов/фильтров, паспорта схем |
+| `manage_automations` | AST Automations| `action, configuration, component_id, trigger, automation, expected, apply, refs` | Парсинг и мутация автоматизаций, каталоги эффектов/фильтров, паспорта схем (`docs`) |
 | `search_components` | Catalog | `action, query, category, platform, component_id, configuration...` | База >940 компонентов, зависимости шин, режимы пинов, инспекция всех компонентов устройства (`device_components`) |
-| `manage_secrets` | Secrets | `action, key, value, ssid, psk, overwrite` | Безопасное управление `secrets.yaml` и Wi-Fi с защитой перезаписи |
+| `manage_secrets` | Secrets | `action, key, value, ssid, password, psk, overwrite` | Безопасное управление `secrets.yaml` и Wi-Fi (`config/set_wifi_credentials` с `password`) с защитой перезаписи |
 | `manage_labels` | Labels | `action, label_id, name, color` | CRUD каталога меток (тегов) парка |
 | `batch_manage_devices` | Batch | `action, configurations, label_ids, updates` | Пакетная архивация, удаление и установка меток |
-| `get_host_info` | Host Info | `action, preferences` | Версии ядра ESPHome, USB-Serial порты, чтение и запись настроек дашборда (`preferences`) |
+| `get_host_info` | Host Info | `action, preferences` | Версии ядра ESPHome, USB-Serial порты, настройки дашборда (`preferences`) и использование диска (`disk_usage`) |
 | `get_board_info` | Boards | `action, board_id, platform, variant, mcu, tag...` | База данных плат, MCU, чипов, распиновка |
-| `manage_build_jobs` | Build Queue | `action, configuration, job_id, status_filter` | Очередь сборки, отмена, сброс кэша (`clean`), профилирование памяти (`analyze_memory`) |
+| `manage_build_jobs` | Build Queue | `action, configuration, job_id, status_filter` | Очередь сборки, отмена, сброс кэша (`clean`, `reset_env`), щадящая очистка (`prune_env`), профилирование памяти (`analyze_memory`) |
 | `batch_compile_and_flash`| Batch Build | `configurations, action, port, force_local, bootloader` | Пакетная компиляция и прошивка группы устройств |
-| `get_firmware_binaries` | Artifacts | `configuration, action, file, save_path` | Инспекция артефактов, выпуск токенов и HTTP-скачивание |
+| `get_firmware_binaries` | Artifacts | `configuration, action, file, save_path` | Инспекция артефактов, выпуск токенов с `md5` и безопасное HTTP-скачивание с проверкой MD5 |
 | `archive_devices` | Archive | `action, configuration` | Мягкая архивация, просмотр и восстановление |
 | `manage_device_labels` | Device Labels | `configuration, label_ids` | Установка/снятие меток конкретного устройства |
-| `manage_version_history`| Git Versioning | `action, configuration, sha, sha_compare, max_count...` | Git история коммитов, diff, show, restore |
-| `manage_remote_build` | Cluster Build | `action, enabled, cleanup_ttl_seconds, hostname, target_port...`| Мониторинг кластера компиляции, Noise XX сопряжение, окно сопряжения (`set_pairing_window`), ротация identity (`rotate_identity`), диспетчер (`set_offloader_settings`) |
+| `manage_version_history`| Git Versioning | `action, configuration, sha, sha_compare, max_count...` | Нативный `version_history/*` и Git fallback: коммиты (`log`), diff (`diff`), show, deleted, restore |
+| `manage_remote_build` | Cluster Build | `action, enabled, cleanup_ttl_seconds, hostname, target_port...`| Мониторинг кластера (вкл. `pairings` и `analyze_memory_supported`), Noise XX сопряжение, окно сопряжения (`set_pairing_window`), ротация identity (`rotate_identity`), диспетчер (`set_offloader_settings`) |
 | `authenticate_esphome` | Security | `action, username, password, token` | Вход (`login`), отзыв токенов сессии (`logout`) и продление доступа (`refresh`) |
 | `get_server_version` | Server | — | SemVer версия MCP-сервера, протокол, ресурсы и промпты |
 

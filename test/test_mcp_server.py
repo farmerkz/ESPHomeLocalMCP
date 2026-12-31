@@ -11,7 +11,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from __version__ import __version__, __version_info__
 from server import (
+    load_env_config,
     resolve_configuration,
+    format_ws_error,
+    compute_config_sha256,
+    apply_config_edits,
+    filter_esphome_log_line,
+    manage_package_files,
     validate_yaml,
     list_devices,
     stream_device_logs,
@@ -93,7 +99,7 @@ class TestMCPServerUnit(unittest.TestCase):
             res = loop.run_until_complete(get_server_version())
             self.assertIn(f"v{__version__}", res)
             self.assertIn("Semantic Versioning 2.0.0", res)
-            self.assertIn("29", res)
+            self.assertIn("30", res)
             self.assertIn("Resources", res)
             self.assertIn("Prompts", res)
         finally:
@@ -149,6 +155,28 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertTrue(sig_manage.parameters["config_only"].default)
         self.assertIn("overwrite", sig_manage.parameters)
         self.assertTrue(sig_manage.parameters["overwrite"].default)
+        self.assertIn("with_hash", sig_manage.parameters)
+        self.assertFalse(sig_manage.parameters["with_hash"].default)
+        self.assertIn("expected_hash", sig_manage.parameters)
+        self.assertEqual(sig_manage.parameters["expected_hash"].default, "")
+        self.assertIn("edits", sig_manage.parameters)
+        self.assertIsNone(sig_manage.parameters["edits"].default)
+
+        sig_logs = inspect.signature(stream_device_logs)
+        self.assertIn("level", sig_logs.parameters)
+        self.assertEqual(sig_logs.parameters["level"].default, "")
+        self.assertIn("tags", sig_logs.parameters)
+        self.assertIsNone(sig_logs.parameters["tags"].default)
+        self.assertIn("max_lines", sig_logs.parameters)
+        self.assertEqual(sig_logs.parameters["max_lines"].default, 0)
+
+        sig_pkg = inspect.signature(manage_package_files)
+        self.assertIn("action", sig_pkg.parameters)
+        self.assertIn("path", sig_pkg.parameters)
+        self.assertIn("new_path", sig_pkg.parameters)
+        self.assertIn("content", sig_pkg.parameters)
+        self.assertIn("configuration", sig_pkg.parameters)
+        self.assertIn("skip", sig_pkg.parameters)
 
         sig_board = inspect.signature(get_board_info)
         self.assertIn("variant", sig_board.parameters)
@@ -205,6 +233,8 @@ class TestMCPServerUnit(unittest.TestCase):
         self.assertEqual(sig_sec.parameters["ssid"].default, "")
         self.assertIn("psk", sig_sec.parameters)
         self.assertEqual(sig_sec.parameters["psk"].default, "")
+        self.assertIn("password", sig_sec.parameters)
+        self.assertEqual(sig_sec.parameters["password"].default, "")
 
         sig_host = inspect.signature(get_host_info)
         self.assertIn("action", sig_host.parameters)
@@ -787,6 +817,161 @@ switch:
         self.assertIn("sensor.bme280_i2c", extracted)
         self.assertIn("sensor.uptime", extracted)
         self.assertIn("switch.gpio", extracted)
+
+    def test_load_env_config_ssl_false_unit(self):
+        """Проверка, что явное ssl = false в .env не сбрасывается в None."""
+        import tempfile
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = os.path.join(tmpdir, ".env")
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write('host = "10.0.0.5"\nport = 8443\nssl = false\n')
+            # Временно подменяем __file__ у модуля server, чтобы читал .env только из tmpdir
+            import server as srv_mod
+            orig_file = srv_mod.__file__
+            try:
+                os.chdir(tmpdir)
+                srv_mod.__file__ = os.path.join(tmpdir, "server.py")
+                host, port, ssl_flag = load_env_config()
+                self.assertEqual(host, "10.0.0.5")
+                self.assertEqual(port, 8443)
+                self.assertIs(ssl_flag, False)
+            finally:
+                srv_mod.__file__ = orig_file
+                os.chdir(orig_cwd)
+
+    def test_resolve_configuration_subfolders_unit(self):
+        """Проверка нормализации путей с подпапками devices/ и пробелами."""
+        self.assertEqual(resolve_configuration("devices/lights/desk.yaml"), "devices/lights/desk.yaml")
+        self.assertEqual(resolve_configuration("config/devices/lights/desk.yaml"), "devices/lights/desk.yaml")
+        self.assertEqual(resolve_configuration("  ./config/test.yaml  "), "test.yaml")
+        self.assertEqual(resolve_configuration("config/test.yaml"), "test.yaml")
+
+    def test_format_ws_error_unit(self):
+        """Проверка диагностики кодов ошибок API 1.30.2."""
+        msg_peer = format_ws_error({"error_code": "no_compatible_peer", "details": "No builder online"})
+        self.assertIn("no_compatible_peer", msg_peer)
+        self.assertIn("force_local=True", msg_peer)
+
+        msg_pre = format_ws_error({"error_code": "precondition_failed", "details": "ESPHome < 2026.12.0"})
+        self.assertIn("precondition_failed", msg_pre)
+        self.assertIn("prune_build_env", msg_pre)
+
+        msg_dup = format_ws_error({"error_code": "already_exists", "details": "File exists"})
+        self.assertIn("already_exists", msg_dup)
+
+    def test_manage_package_files_validation_unit(self):
+        """Проверка локальной валидации всех 6 действий manage_package_files."""
+        loop = asyncio.new_event_loop()
+        try:
+            r_bad = loop.run_until_complete(manage_package_files(action="unknown"))
+            self.assertIn("неизвестное действие", r_bad)
+
+            r_create_no_path = loop.run_until_complete(manage_package_files(action="create", content="wifi: {}"))
+            self.assertIn("'path'", r_create_no_path)
+
+            r_create_no_content = loop.run_until_complete(manage_package_files(action="create", path="packages/a.yaml", content="   "))
+            self.assertIn("'content'", r_create_no_content)
+
+            r_del = loop.run_until_complete(manage_package_files(action="delete"))
+            self.assertIn("'path'", r_del)
+
+            r_ren = loop.run_until_complete(manage_package_files(action="rename", path="packages/a.yaml"))
+            self.assertIn("'new_path'", r_ren)
+
+            r_use = loop.run_until_complete(manage_package_files(action="usage"))
+            self.assertIn("'path'", r_use)
+
+            r_dep = loop.run_until_complete(manage_package_files(action="dependencies"))
+            self.assertIn("'configuration'", r_dep)
+        finally:
+            loop.close()
+
+    def test_manage_device_config_edit_and_hash_unit(self):
+        """Проверка compute_config_sha256, apply_config_edits и валидации action='edit'."""
+        yaml_a = "esphome:\n  name: node-a\nlogger:\n"
+        yaml_crlf = "esphome:\r\n  name: node-a\r\nlogger:\r\n\r\n"
+        hash_a = compute_config_sha256(yaml_a)
+        self.assertEqual(hash_a, compute_config_sha256(yaml_crlf))
+        self.assertEqual(len(hash_a), 64)
+
+        # Успешная замена
+        updated, new_hash = apply_config_edits(
+            yaml_a,
+            [{"old_text": "name: node-a", "new_text": "name: node-b"}],
+            expected_hash=hash_a,
+        )
+        self.assertIn("name: node-b", updated)
+        self.assertNotEqual(new_hash, hash_a)
+
+        # Неверный expected_hash
+        with self.assertRaises(ValueError) as ctx_hash:
+            apply_config_edits(yaml_a, [{"old_text": "name: node-a", "new_text": "name: node-b"}], expected_hash="deadbeef")
+        self.assertIn("precondition_failed", str(ctx_hash.exception))
+
+        # 0 совпадений
+        with self.assertRaises(ValueError) as ctx_zero:
+            apply_config_edits(yaml_a, [{"old_text": "missing_key", "new_text": "x"}])
+        self.assertIn("не найден", str(ctx_zero.exception))
+
+        # >1 совпадений
+        dup_yaml = "a: 1\nb: 1\n"
+        with self.assertRaises(ValueError) as ctx_multi:
+            apply_config_edits(dup_yaml, [{"old_text": "1", "new_text": "2"}])
+        self.assertIn("2 раз", str(ctx_multi.exception))
+
+        # Пустой результат
+        with self.assertRaises(ValueError) as ctx_empty:
+            apply_config_edits("hello", [{"old_text": "hello", "new_text": "   "}])
+        self.assertIn("invalid_args", str(ctx_empty.exception))
+
+        # Валидация инструмента
+        loop = asyncio.new_event_loop()
+        try:
+            r_no_edits = loop.run_until_complete(manage_device_config(action="edit", configuration="test.yaml"))
+            self.assertIn("edits", r_no_edits)
+            r_bad_edit = loop.run_until_complete(manage_device_config(action="edit", configuration="test.yaml", edits=[{"old_text": "", "new_text": "x"}]))
+            self.assertIn("old_text", r_bad_edit)
+        finally:
+            loop.close()
+
+    def test_stream_device_logs_filter_unit(self):
+        """Проверка фильтрации строк лога ESPHome по level/tags и валидации аргументов."""
+        line_err = "[10:00:01][E][wifi:123]: Connection lost"
+        line_warn = "[10:00:02][W][sensor:045]: Timeout"
+        line_dbg = "[10:00:03][D][wifi:200]: Signal -60 dBm"
+        line_state = "[S][sensor:temp]: 23.4"
+        line_cli = "INFO Starting log output from test.local..."
+
+        self.assertEqual(filter_esphome_log_line(line_err, "WARN"), (True, True))
+        self.assertEqual(filter_esphome_log_line(line_warn, "WARN"), (True, True))
+        self.assertEqual(filter_esphome_log_line(line_dbg, "WARN"), (True, False))
+        self.assertEqual(filter_esphome_log_line(line_dbg, "", ["WIFI"]), (True, True))
+        self.assertEqual(filter_esphome_log_line(line_warn, "", ["wifi"]), (True, False))
+        self.assertEqual(filter_esphome_log_line(line_state, "INFO"), (False, False))
+        self.assertEqual(filter_esphome_log_line(line_cli, "INFO"), (False, False))
+        self.assertEqual(filter_esphome_log_line(line_cli), (False, True))
+
+        loop = asyncio.new_event_loop()
+        try:
+            r_lvl = loop.run_until_complete(stream_device_logs(configuration="test.yaml", level="TRACE"))
+            self.assertIn("недопустимый уровень", r_lvl)
+            r_tags = loop.run_until_complete(stream_device_logs(configuration="test.yaml", tags=[f"t{i}" for i in range(21)]))
+            self.assertIn("не более 20 тегов", r_tags)
+        finally:
+            loop.close()
+
+    def test_prompts_valid_actions_unit(self):
+        """Проверка, что встроенные промпты используют валидные action для manage_version_history."""
+        p_trouble = prompt_troubleshoot_offline_device("test.yaml")
+        self.assertNotIn('action="list_versions"', p_trouble)
+        self.assertNotIn('action="get_diff"', p_trouble)
+        self.assertIn('action="log"', p_trouble)
+        self.assertIn('action="diff"', p_trouble)
+
+        p_upgrade = prompt_safe_firmware_upgrade("test.yaml")
+        self.assertNotIn('action="list_versions"', p_upgrade)
+        self.assertIn('action="log"', p_upgrade)
 
 
 class TestMCPServerIntegration(unittest.IsolatedAsyncioTestCase):
@@ -1797,6 +1982,50 @@ class TestMCPServerIntegration(unittest.IsolatedAsyncioTestCase):
         finally:
             if orig_yaml:
                 await manage_device_config(action="update", configuration="test.yaml", content=orig_yaml)
+
+    async def test_manage_package_files_integration(self):
+        """Интеграционное тестирование manage_package_files (list и dependencies на test.yaml)."""
+        print("\n📁 Запуск тестов manage_package_files (files/list_packages, files/dependencies)...")
+        res_list = await manage_package_files(action="list")
+        self.assertIsInstance(res_list, str)
+        self.assertTrue("Package-YAML" in res_list or "не найдены" in res_list, res_list)
+        res_deps = await manage_package_files(action="dependencies", configuration="test.yaml")
+        self.assertIsInstance(res_deps, str)
+        self.assertIn("Зависимости устройства `test.yaml`", res_deps)
+        print("  - files/list_packages и files/dependencies: УСПЕШНО")
+
+    async def test_get_host_info_disk_usage_integration(self):
+        """Интеграционное тестирование get_host_info(action='disk_usage') через subscribe_events."""
+        print("\n💾 Запуск теста get_host_info(action='disk_usage')...")
+        res = await get_host_info(action="disk_usage")
+        self.assertIsInstance(res, str)
+        self.assertIn("Использование диска ESPHome", res)
+        print("  - disk_usage (initial_state): УСПЕШНО")
+
+    async def test_manage_device_config_with_hash_and_edit_lifecycle(self):
+        """Интеграционное тестирование get(with_hash=True) и edit(expected_hash=...) с откатом на test.yaml."""
+        print("\n🔒 Запуск теста manage_device_config (with_hash + edit CAS)...")
+        orig_res = await manage_device_config(action="get", configuration="test.yaml", with_hash=True)
+        m_hash = re.search(r"\*\*SHA256:\*\* `([0-9a-f]{64})`", orig_res)
+        m_yaml = re.search(r"```yaml\n(.*?)\n```", orig_res, re.DOTALL)
+        self.assertIsNotNone(m_hash, f"SHA256 не найден в ответе: {orig_res[:300]}")
+        self.assertIsNotNone(m_yaml, "YAML не найден в ответе")
+        orig_hash = m_hash.group(1)
+        orig_yaml = m_yaml.group(1)
+
+        marker = "# v1.19.0-cas-test-marker"
+        try:
+            edit_res = await manage_device_config(
+                action="edit",
+                configuration="test.yaml",
+                expected_hash=orig_hash,
+                edits=[{"old_text": "esphome:", "new_text": f"{marker}\nesphome:"}],
+            )
+            self.assertIn("успешно", edit_res.lower(), edit_res)
+            self.assertIn("Новый SHA256", edit_res)
+            print("  - edit с проверкой SHA256: УСПЕШНО")
+        finally:
+            await manage_device_config(action="update", configuration="test.yaml", content=orig_yaml)
 
 
 if __name__ == "__main__":

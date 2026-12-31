@@ -64,22 +64,31 @@ def load_env_config() -> tuple[str, int, bool | None]:
         if not isinstance(data, dict):
             raise ValueError("Содержимое TOML файла должно содержать ключевые пары")
 
+        api_section = data.get("api") if isinstance(data.get("api"), dict) else {}
+        esphome_section = data.get("esphome") if isinstance(data.get("esphome"), dict) else {}
+
+        def _first_not_none(*values):
+            for v in values:
+                if v is not None:
+                    return v
+            return None
+
         # Извлекаем хост из корня TOML или секции [api] / [esphome]
         host = (
             data.get("host")
             or data.get("ip")
-            or data.get("api", {}).get("host")
-            or data.get("api", {}).get("ip")
-            or data.get("esphome", {}).get("host")
-            or data.get("esphome", {}).get("ip")
+            or api_section.get("host")
+            or api_section.get("ip")
+            or esphome_section.get("host")
+            or esphome_section.get("ip")
             or FALLBACK_HOST
         )
 
-        port_val = (
-            data.get("port")
-            or data.get("api", {}).get("port")
-            or data.get("esphome", {}).get("port")
-            or FALLBACK_PORT
+        port_val = _first_not_none(
+            data.get("port"),
+            api_section.get("port"),
+            esphome_section.get("port"),
+            FALLBACK_PORT,
         )
 
         try:
@@ -92,11 +101,11 @@ def load_env_config() -> tuple[str, int, bool | None]:
         if not host_str:
             host_str = FALLBACK_HOST
 
-        # Читаем явный параметр ssl (bool или None если не задан)
-        ssl_val = (
-            data.get("ssl")
-            or data.get("api", {}).get("ssl")
-            or data.get("esphome", {}).get("ssl")
+        # Читаем явный параметр ssl (bool или None если не задан; не используем `or`, чтобы не терять False)
+        ssl_val = _first_not_none(
+            data.get("ssl"),
+            api_section.get("ssl"),
+            esphome_section.get("ssl"),
         )
         if ssl_val is None:
             ssl = FALLBACK_SSL  # автоопределение по порту
@@ -169,19 +178,205 @@ def clean_ansi(text: str) -> str:
 def resolve_configuration(configuration: str) -> str:
     """
     Нормализует параметр configuration для передачи в ESPHome API.
-    
-    Возвращает имя конфигурации (config_name) для ESPHome API.
-    Вся информация обрабатывается исключительно через ESPHome API без доступа к локальным файлам.
-    
-    Правила:
-      - "config/foo.yaml" → "foo.yaml"  — обрезаем префикс config/
-      - "foo.yaml"        → "foo.yaml"  — имя конфигурации в ESPHome API
-    """
-    # Убираем префикс config/
-    if configuration.startswith("config/"):
-        configuration = configuration[7:]
 
-    return configuration
+    Возвращает относительное имя конфигурации (config_name) для ESPHome API.
+    Вся информация обрабатывается исключительно через ESPHome API без доступа к локальным файлам.
+
+    Правила:
+      - "config/foo.yaml"                → "foo.yaml"
+      - "./config/foo.yaml"              → "foo.yaml"
+      - "config/devices/lights/desk.yaml" → "devices/lights/desk.yaml"
+      - "devices/lights/desk.yaml"       → "devices/lights/desk.yaml"
+      - "foo.yaml"                       → "foo.yaml"
+    """
+    cfg = (configuration or "").strip()
+    if cfg.startswith("./"):
+        cfg = cfg[2:]
+    if cfg.startswith("config/"):
+        cfg = cfg[7:]
+    return cfg
+
+
+def format_ws_error(data: dict, prefix: str = "Ошибка API ESPHome") -> str:
+    """
+    Форматирует ответ с ошибкой ESPHome WebSocket API с понятной диагностикой
+    для типовых кодов ошибок Device Builder (включая API 1.30.2 / 2026.12).
+    """
+    error_code = str(data.get("error_code") or "").strip()
+    details = data.get("details")
+    detail_text = str(details).strip() if details is not None and str(details).strip() else str(data)
+
+    hints = {
+        "no_compatible_peer": (
+            "На offloader включена политика version_match_policy='exact_required', но сейчас нет "
+            "подходящего онлайн-билдера с совместимой версией ESPHome. Используйте force_local=True "
+            "или проверьте пул узлов через manage_remote_build(action='get_settings')."
+        ),
+        "precondition_failed": (
+            "Нарушено предусловие операции (например, несовпадение CAS/expected_hash, "
+            "версия ESPHome < 2026.12.0 для prune_build_env или изменившиеся ссылки в files/rename)."
+        ),
+        "already_exists": "Целевой файл или ресурс уже существует.",
+    }
+
+    code_label = f" [{error_code}]" if error_code else ""
+    msg = f"{prefix}{code_label}: {detail_text}"
+    if error_code in hints:
+        msg += f"\n💡 {hints[error_code]}"
+    return msg
+
+
+def _format_bytes(num_bytes: int | float) -> str:
+    """Форматирует размер в байтах в человекочитаемый вид (Б / КБ / МБ / ГБ)."""
+    try:
+        val = float(num_bytes)
+    except (TypeError, ValueError):
+        return "н/д"
+    if val >= 1024 ** 3:
+        return f"{val / (1024 ** 3):.2f} ГБ"
+    if val >= 1024 ** 2:
+        return f"{val / (1024 ** 2):.2f} МБ"
+    if val >= 1024:
+        return f"{val / 1024:.2f} КБ"
+    return f"{int(val)} Б"
+
+
+def compute_config_sha256(content: str) -> str:
+    """
+    Вычисляет SHA-256 текста YAML-конфигурации в формате ESPHome Device Builder (with_hash=true):
+    нормализует переводы строк CRLF -> LF и отбрасывает завершающие переводы строк.
+    """
+    normalized = content.replace("\r\n", "\n").rstrip("\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def apply_config_edits(
+    current_yaml: str,
+    edits: list[dict],
+    expected_hash: str = "",
+) -> tuple[str, str]:
+    """
+    Применяет последовательность точечных замен к тексту YAML с проверкой SHA-256 (CAS).
+
+    Каждая правка должна иметь вид {"old_text": "...", "new_text": "..."}.
+    Возвращает кортеж (new_yaml, new_sha256).
+    При нарушении условий выбрасывает ValueError с префиксом кода ошибки.
+    """
+    if expected_hash and expected_hash.strip():
+        actual_hash = compute_config_sha256(current_yaml)
+        if actual_hash.lower() != expected_hash.strip().lower():
+            raise ValueError(
+                f"precondition_failed: ожидаемый sha256 ({expected_hash.strip()}) не совпадает "
+                f"с текущим ({actual_hash}). Перечитайте конфиг через manage_device_config(action='get', with_hash=True)."
+            )
+
+    if not current_yaml or not current_yaml.strip():
+        raise ValueError("precondition_failed: исходная конфигурация пуста.")
+
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("invalid_args: параметр 'edits' должен быть непустым списком словарей {old_text, new_text}.")
+
+    updated = current_yaml
+    for idx, edit in enumerate(edits, start=1):
+        if not isinstance(edit, dict):
+            raise ValueError(f"invalid_args: правка #{idx} должна быть словарём {{'old_text': ..., 'new_text': ...}}.")
+        old_text = edit.get("old_text")
+        new_text = edit.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError(f"invalid_args: правка #{idx} должна содержать непустую строку 'old_text'.")
+        if not isinstance(new_text, str):
+            raise ValueError(f"invalid_args: правка #{idx} должна содержать строку 'new_text'.")
+
+        # Считаем вхождения с учётом перекрытий (как в upstream rewrite_yaml)
+        count = 0
+        start = 0
+        while True:
+            pos = updated.find(old_text, start)
+            if pos == -1:
+                break
+            count += 1
+            start = pos + 1
+
+        if count == 0:
+            raise ValueError(f"precondition_failed: правка #{idx} — фрагмент old_text не найден в конфигурации.")
+        if count > 1:
+            raise ValueError(
+                f"precondition_failed: правка #{idx} — фрагмент old_text найден {count} раз(а); "
+                f"уточните контекст для однозначной замены."
+            )
+
+        updated = updated.replace(old_text, new_text, 1)
+
+    if not updated.strip():
+        raise ValueError("invalid_args: после применения правок конфигурация стала пустой.")
+
+    return updated, compute_config_sha256(updated)
+
+
+_ESPHOME_LOG_LEVEL_RANK = {
+    "ERROR": 1,
+    "WARN": 2,
+    "INFO": 3,
+    "CONFIG": 4,
+    "DEBUG": 5,
+    "VERBOSE": 6,
+    "VERY_VERBOSE": 7,
+}
+_ESPHOME_LOG_CODE_MAP = {
+    "E": "ERROR",
+    "W": "WARN",
+    "I": "INFO",
+    "C": "CONFIG",
+    "D": "DEBUG",
+    "V": "VERBOSE",
+    "VV": "VERY_VERBOSE",
+}
+_ESPHOME_LOG_LINE_RE = re.compile(
+    r"^(?:\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\])?\[(VV|[EWICDVRS])\]\[([^:\]]+)(?::\d+)?\]"
+)
+
+
+def filter_esphome_log_line(
+    line: str,
+    min_level: str = "",
+    tags: list[str] | None = None,
+) -> tuple[bool, bool]:
+    """
+    Классифицирует строку лога ESPHome и проверяет соответствие фильтрам level/tags.
+
+    Возвращает кортеж (is_device_log, matches_filter):
+      - is_device_log=True для строк вида [HH:MM:SS][L][tag:line] или [L][tag:line] (кроме [S]).
+      - При отсутствии фильтров (min_level="" и tags пуст) пропускаются все строки.
+      - При включённых фильтрах state-строки [S] и служебные строки CLI отсеиваются.
+    """
+    level_key = (min_level or "").strip().upper()
+    norm_tags = [t.strip().lower() for t in (tags or []) if isinstance(t, str) and t.strip()]
+    has_filter = bool(level_key or norm_tags)
+
+    m = _ESPHOME_LOG_LINE_RE.match(line.strip())
+    if not m:
+        return (False, not has_filter)
+
+    code, tag = m.group(1), m.group(2)
+    if code == "S":
+        # Строки публикации состояний не считаются обычными логами при фильтрации
+        return (False, not has_filter)
+
+    is_device_log = True
+    if not has_filter:
+        return (is_device_log, True)
+
+    if level_key:
+        line_level_name = _ESPHOME_LOG_CODE_MAP.get(code, "")
+        line_rank = _ESPHOME_LOG_LEVEL_RANK.get(line_level_name, 99)
+        target_rank = _ESPHOME_LOG_LEVEL_RANK.get(level_key, 99)
+        if line_rank > target_rank:
+            return (is_device_log, False)
+
+    if norm_tags and tag.lower() not in norm_tags:
+        return (is_device_log, False)
+
+    return (is_device_log, True)
 
 
 async def execute_ws_command(host: str, command_type: str, args: dict,
@@ -216,7 +411,7 @@ async def execute_ws_command(host: str, command_type: str, args: dict,
                     
                     if data.get("error_code") or data.get("type") == "error":
                         logger.error(f"Ошибка API ESPHome: {data}")
-                        return f"Ошибка API ESPHome: {data.get('details', data)}"
+                        return format_ws_error(data)
                     
                     if data.get("message_id") == request_id:
                         if data.get("event") == "output":
@@ -252,7 +447,7 @@ async def execute_ws_command(host: str, command_type: str, args: dict,
                     data = json.loads(res)
                     if data.get("error_code") or data.get("type") == "error":
                         logger.error(f"Ошибка API ESPHome: {data}")
-                        return f"Ошибка API ESPHome: {data.get('details', data)}"
+                        return format_ws_error(data)
                         
                     if data.get("message_id") == request_id and "result" in data:
                         if data["result"] is None:
@@ -274,7 +469,10 @@ async def execute_ws_command(host: str, command_type: str, args: dict,
                 
                 async for message in ws:
                     data = json.loads(message)
-                    
+                    if data.get("error_code") or data.get("type") == "error":
+                        logger.error(f"Ошибка API ESPHome при follow_job: {data}")
+                        return format_ws_error(data)
+
                     if data.get("message_id") == follow_id:
                         event = data.get("event")
                         
@@ -570,7 +768,7 @@ async def list_devices(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> st
                     friendly = dev.get("friendly_name") or name
                     
                     runtime = dev.get("runtime_state", {}) or {}
-                    state = runtime.get("state", dev.get("state", "unknown"))
+                    state = str(runtime.get("state", dev.get("state", "unknown")) or "unknown")
                     ip_addrs = runtime.get("ip_addresses", [])
                     ip_str = ", ".join(ip_addrs) if ip_addrs else "не определен"
                     deployed_ver = runtime.get("deployed_version", "неизвестно")
@@ -585,12 +783,16 @@ async def list_devices(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> st
 
                     ota_signed = bool(runtime.get("ota_signed", dev.get("ota_signed", False)))
                     ota_signing_key = bool(dev.get("ota_signing_key", False))
+                    load_error = str(dev.get("load_error") or "").strip()
+                    subfolder_note = " *(подкаталог `devices/`, только локальная сборка)*" if str(config).startswith("devices/") else ""
                     extra_lines = ""
                     if ota_signed or ota_signing_key:
-                        extra_lines = f"\n  - Цифровая подпись OTA (Signed OTA): устройство={'Да' if ota_signed else 'Нет'}, ключ в конфиге={'Да' if ota_signing_key else 'Нет'}"
+                        extra_lines += f"\n  - Цифровая подпись OTA (Signed OTA): устройство={'Да' if ota_signed else 'Нет'}, ключ в конфиге={'Да' if ota_signing_key else 'Нет'}"
+                    if load_error:
+                        extra_lines += f"\n  - ⚠️ **Ошибка загрузки (`load_error`):** {load_error}"
 
                     output.append(
-                        f"- **{friendly}** (`{config}`):\n"
+                        f"- **{friendly}** (`{config}`){subfolder_note}:\n"
                         f"  - Имя/Hostname: `{name}`\n"
                         f"  - Статус: **{state.upper()}** (IP: {ip_str})\n"
                         f"  - Версия прошивки: {deployed_ver}\n"
@@ -608,6 +810,8 @@ async def list_devices(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> st
 @mcp.tool()
 async def stream_device_logs(configuration: str, port: str = "OTA", duration_seconds: int = 10,
                                lines_count: int = 50, no_states: bool = False,
+                               level: str = "", tags: list[str] | None = None,
+                               max_lines: int = 0,
                                host: str = DEFAULT_HOST, api_port: int = DEFAULT_PORT) -> str:
     """
     Инструмент 6 (P0): Чтение и вывод логов работы устройства в реальном времени.
@@ -616,20 +820,43 @@ async def stream_device_logs(configuration: str, port: str = "OTA", duration_sec
       - configuration: имя конфигурации устройства на сервере ESPHome API
       - port: "OTA" (по умолчанию) или serial-порт (/dev/ttyUSB0, COM3 и т.д.)
       - duration_seconds: продолжительность сбора логов в секундах (1-60, по умолчанию 10)
-      - lines_count: максимальное количество собираемых строк (по умолчанию 50)
+      - lines_count: максимальное количество возвращаемых строк хвоста (по умолчанию 50)
       - no_states: подавление событий изменения состояний для снижения шума (по умолчанию False)
+      - level: фильтр по минимальному уровню серьёзности (ERROR, WARN, INFO, CONFIG, DEBUG, VERBOSE, VERY_VERBOSE)
+      - tags: фильтр по списку тегов компонентов (до 20 шт., без учёта регистра, например ["wifi", "sensor"])
+      - max_lines: досрочная остановка сбора при достижении указанного числа совпавших строк (0 — без отдельного лимита)
       - host: хост сервера ESPHome
       - api_port: сетевой порт WebSocket API ESPHome
     """
+    level_clean = (level or "").strip().upper()
+    if level_clean and level_clean not in _ESPHOME_LOG_LEVEL_RANK:
+        allowed_lvls = ", ".join(_ESPHOME_LOG_LEVEL_RANK.keys())
+        return f"Ошибка: недопустимый уровень логирования '{level}'. Допустимые: {allowed_lvls}."
+
+    if tags is not None:
+        if not isinstance(tags, list):
+            return "Ошибка: параметр 'tags' должен быть списком строк."
+        if len(tags) > 20:
+            return f"Ошибка: параметр 'tags' поддерживает не более 20 тегов (передано {len(tags)})."
+
     config_name = resolve_configuration(configuration)
     duration_seconds = max(1, min(60, duration_seconds))
     lines_count = max(1, min(500, lines_count))
+    effective_max = max_lines if max_lines and max_lines > 0 else lines_count
+    effective_port = port.strip() if isinstance(port, str) and port.strip() else "OTA"
+    has_filter = bool(level_clean or tags)
     
     url = get_ws_url(host, api_port)
     msg_id = "logs_stream_1"
     output_log = []
+    connection_lines = []
+    total_device_lines = 0
     
-    logger.info(f"Подключение к {url} для чтения логов {config_name} (порт: {port}, время: {duration_seconds}s, no_states={no_states})...")
+    logger.info(
+        f"Подключение к {url} для чтения логов {config_name} "
+        f"(порт: {effective_port}, время: {duration_seconds}s, no_states={no_states}, "
+        f"level={level_clean!r}, tags={tags!r}, max_lines={max_lines})..."
+    )
     
     try:
         async with websockets.connect(url, ping_interval=None) as ws:
@@ -638,7 +865,7 @@ async def stream_device_logs(configuration: str, port: str = "OTA", duration_sec
             if first_msg.get("requires_auth"):
                 return "Ошибка: ESPHome требует авторизацию, но MCP-сервер пока не поддерживает передачу паролей (requires_auth=true)."
             
-            logs_args = {"configuration": config_name, "port": port}
+            logs_args = {"configuration": config_name, "port": effective_port}
             if no_states:
                 logs_args["no_states"] = True
 
@@ -652,7 +879,7 @@ async def stream_device_logs(configuration: str, port: str = "OTA", duration_sec
             while True:
                 elapsed = asyncio.get_event_loop().time() - start_time
                 remaining_time = duration_seconds - elapsed
-                if remaining_time <= 0 or len(output_log) >= lines_count:
+                if remaining_time <= 0 or len(output_log) >= effective_max:
                     break
                     
                 try:
@@ -662,22 +889,42 @@ async def stream_device_logs(configuration: str, port: str = "OTA", duration_sec
                     
                 data = json.loads(message)
                 if data.get("error_code") or data.get("type") == "error":
-                    return f"Ошибка чтения логов: {data.get('details', data)}"
+                    return format_ws_error(data, prefix="Ошибка чтения логов")
                     
-                if data.get("message_id") == msg_id and data.get("event") == "output":
-                    line_data = data.get("data", "")
-                    if isinstance(line_data, dict):
-                        line = line_data.get("line", "").strip()
-                    else:
-                        line = str(line_data).strip()
-                    if line:
-                        output_log.append(clean_ansi(line))
+                if data.get("message_id") == msg_id:
+                    event = data.get("event")
+                    if event == "output":
+                        line_data = data.get("data", "")
+                        if isinstance(line_data, dict):
+                            line = line_data.get("line", "").strip()
+                        else:
+                            line = str(line_data).strip()
+                        if line:
+                            cleaned = clean_ansi(line)
+                            is_dev, matches = filter_esphome_log_line(cleaned, level_clean, tags)
+                            if is_dev:
+                                total_device_lines += 1
+                            elif has_filter:
+                                connection_lines.append(cleaned)
+                            if matches:
+                                output_log.append(cleaned)
+                    elif event == "result":
+                        break
                         
             if not output_log:
+                if has_filter and (total_device_lines > 0 or connection_lines):
+                    return (
+                        f"Логи устройства ({config_name}, {effective_port}) получены "
+                        f"(строк устройства: {total_device_lines}), но ни одна строка не совпала с фильтром "
+                        f"(level={level_clean or 'любой'}, tags={tags or 'все'})."
+                    )
                 return f"Логи устройства ({config_name}) не получены за {duration_seconds} сек. (Устройство оффлайн или тишина в порте)."
                 
             tail = "\n".join(output_log[-lines_count:])
-            return f"Собрано {len(output_log)} строк лога ({config_name}, {port}):\n\n{tail}"
+            filter_note = ""
+            if has_filter:
+                filter_note = f", фильтр: level={level_clean or 'любой'}, tags={tags or 'все'}, всего строк устройства: {total_device_lines}"
+            return f"Собрано {len(output_log)} строк лога ({config_name}, {effective_port}{filter_note}):\n\n{tail}"
                 
     except Exception as e:
         error_msg = f"Ошибка чтения логов ({url}): {str(e)}"
@@ -852,6 +1099,9 @@ async def manage_device_config(
     apply: bool = False,
     project_name: str = "",
     ignore_device: bool = True,
+    with_hash: bool = False,
+    expected_hash: str = "",
+    edits: list[dict] | None = None,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT
 ) -> str:
@@ -859,8 +1109,9 @@ async def manage_device_config(
     Инструмент 9 (P1/P2): Управление конфигурацией устройств ESPHome через API.
 
     Параметр action поддерживает следующие действия:
-      - "get"                — прочитать содержимое YAML-конфигурации устройства
-      - "update"             — записать новое содержимое YAML-конфигурации (требует content, опционально expected для CAS)
+      - "get"                — прочитать содержимое YAML-конфигурации устройства (при with_hash=True добавляет SHA-256)
+      - "update"             — записать новое содержимое YAML-конфигурации (требует content, опционально expected или expected_hash для CAS)
+      - "edit"               — точечное атомарное редактирование YAML по списку замен edits=[{old_text, new_text}] с CAS-защитой по expected_hash
       - "create"             — создать новую конфигурацию устройства:
                                 - по готовому YAML (параметр content)
                                 - или по шаблону платы (параметр board_id, опционально friendly_name, ssid, psk)
@@ -879,7 +1130,7 @@ async def manage_device_config(
       - "ignore"             — скрытие или восстановление видимости устройства в дашборде (devices/ignore)
 
     Параметры:
-      - configuration:      имя файла ("test.yaml") или относительный путь ("config/test.yaml")
+      - configuration:      имя файла ("test.yaml") или относительный путь ("config/test.yaml", "devices/lights/desk.yaml")
       - content:            содержимое YAML для действий "update" или "create"
       - new_name:           новое имя для действия "rename"
       - new_friendly_name:  новое отображаемое имя для действий "edit_friendly_name" и "rename"
@@ -898,6 +1149,9 @@ async def manage_device_config(
       - apply:              применить ли добавление компонента на диск (для "add_component")
       - project_name:       имя проекта для действия "import"
       - ignore_device:      флаг скрытия устройства (True — скрыть, False — восстановить видимость) для действия "ignore"
+      - with_hash:          при action="get" вернуть SHA-256 хеш конфигурации для последующей CAS-записи (expected_hash)
+      - expected_hash:      ожидаемый SHA-256 хеш конфигурации перед записью (для действий "update" и "edit")
+      - edits:              список точечных замен [{"old_text": "...", "new_text": "..."}] для действия "edit"
       - host:               хост сервера ESPHome
       - port:               сетевой порт WebSocket API ESPHome
     """
@@ -907,6 +1161,7 @@ async def manage_device_config(
     command_map = {
         "get":                "devices/get_config",
         "update":             "devices/update_config",
+        "edit":               "devices/update_config",
         "create":             "devices/create",
         "rename":             "devices/rename",
         "edit_friendly_name": "devices/edit_friendly_name",
@@ -920,7 +1175,7 @@ async def manage_device_config(
 
     action = action.strip().lower()
     if action not in command_map:
-        return f"Ошибка: неизвестное действие '{action}'. Допустимые: get, update, create, rename, edit_friendly_name, delete, key, add_component, metadata, import, ignore."
+        return f"Ошибка: неизвестное действие '{action}'. Допустимые: {', '.join(command_map.keys())}."
 
     command = command_map[action]
     config_name = resolve_configuration(configuration)
@@ -934,6 +1189,15 @@ async def manage_device_config(
         args = {"configuration": config_name, "content": content, "allow_wipe": allow_wipe}
         if expected:
             args["expected"] = expected
+    elif action == "edit":
+        if not config_name:
+            return "Ошибка: для действия 'edit' необходимо указать параметр configuration."
+        if not isinstance(edits, list) or not edits:
+            return "Ошибка: для действия 'edit' необходимо указать непустой список правок 'edits' ([{'old_text': ..., 'new_text': ...}])."
+        for idx, e_item in enumerate(edits, start=1):
+            if not isinstance(e_item, dict) or not isinstance(e_item.get("old_text"), str) or not e_item.get("old_text") or not isinstance(e_item.get("new_text"), str):
+                return f"Ошибка: правка #{idx} в 'edits' должна быть словарём с непустой строкой 'old_text' и строкой 'new_text'."
+        args = {"configuration": config_name, "allow_wipe": False}
     elif action == "create":
         name = config_name.removesuffix(".yaml")
         args = {"name": name, "overwrite": overwrite}
@@ -1012,9 +1276,10 @@ async def manage_device_config(
             if first_msg.get("requires_auth"):
                 return "Ошибка: ESPHome требует авторизацию, но MCP-сервер пока не поддерживает передачу паролей (requires_auth=true)."
 
-            # Для add_component в режиме dry-run (apply=False) сначала считываем текущий YAML
-            if action == "add_component" and not apply:
-                get_cfg_id = "add_comp_get_cfg_1"
+            # Для add_component (dry-run), edit и update с expected_hash сначала считываем текущий YAML
+            computed_new_hash = ""
+            if (action == "add_component" and not apply) or action == "edit" or (action == "update" and expected_hash and not expected):
+                get_cfg_id = "manage_cfg_pre_get_1"
                 await ws.send(json.dumps({
                     "command": "devices/get_config",
                     "message_id": get_cfg_id,
@@ -1022,8 +1287,30 @@ async def manage_device_config(
                 }))
                 cur_cfg_resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
                 if cur_cfg_resp.get("error_code"):
-                    return f"Ошибка чтения конфигурации перед добавлением компонента: {cur_cfg_resp.get('details', cur_cfg_resp)}"
-                args["yaml"] = cur_cfg_resp.get("result", "")
+                    return format_ws_error(cur_cfg_resp, prefix="Ошибка чтения конфигурации перед операцией")
+                raw_cur = cur_cfg_resp.get("result", "")
+                if isinstance(raw_cur, dict):
+                    raw_cur = raw_cur.get("content", "")
+                current_yaml = raw_cur if isinstance(raw_cur, str) else str(raw_cur or "")
+
+                if action == "add_component":
+                    args["yaml"] = current_yaml
+                elif action == "update":
+                    actual_hash = compute_config_sha256(current_yaml)
+                    if actual_hash.lower() != expected_hash.strip().lower():
+                        return (
+                            f"Ошибка [precondition_failed]: ожидаемый sha256 ({expected_hash.strip()}) "
+                            f"не совпадает с текущим ({actual_hash}) для `{config_name}`. "
+                            f"Перечитайте файл через manage_device_config(action='get', with_hash=True)."
+                        )
+                    args["expected"] = current_yaml
+                elif action == "edit":
+                    try:
+                        new_yaml, computed_new_hash = apply_config_edits(current_yaml, edits or [], expected_hash)
+                    except ValueError as ve:
+                        return f"Ошибка при применении правок к `{config_name}`: {ve}"
+                    args["content"] = new_yaml
+                    args["expected"] = current_yaml
 
             await ws.send(json.dumps({
                 "command": command,
@@ -1036,17 +1323,35 @@ async def manage_device_config(
                 if data.get("message_id") != msg_id:
                     continue
                 if data.get("error_code"):
-                    return f"Ошибка команды {action!r}: {data.get('details', data)}"
+                    return format_ws_error(data, prefix=f"Ошибка команды {action!r}")
 
                 result = data.get("result")
 
                 if action == "get":
-                    if not result:
+                    raw_result = result.get("content", "") if isinstance(result, dict) else result
+                    if not raw_result:
                         return f"Файл {config_name!r} пустой или не найден."
-                    return f"### Содержимое конфигурации `{config_name}`:\n\n```yaml\n{result}\n```"
+                    if with_hash:
+                        cfg_hash = compute_config_sha256(str(raw_result))
+                        return (
+                            f"### Содержимое конфигурации `{config_name}`:\n\n"
+                            f"**SHA256:** `{cfg_hash}`\n\n"
+                            f"```yaml\n{raw_result}\n```"
+                        )
+                    return f"### Содержимое конфигурации `{config_name}`:\n\n```yaml\n{raw_result}\n```"
 
                 elif action == "update":
+                    if with_hash or expected_hash:
+                        new_hash = compute_config_sha256(content)
+                        return f"✅ Конфигурация `{config_name}` успешно обновлена.\n**Новый SHA256:** `{new_hash}`"
                     return f"✅ Конфигурация `{config_name}` успешно обновлена."
+
+                elif action == "edit":
+                    return (
+                        f"✅ Точечное редактирование `{config_name}` выполнено успешно.\n"
+                        f"- **Применено правок:** {len(edits or [])}\n"
+                        f"- **Новый SHA256:** `{computed_new_hash}`"
+                    )
 
                 elif action == "create":
                     real_name = (result or {}).get("configuration", f"{args['name']}.yaml")
@@ -1094,6 +1399,8 @@ async def manage_device_config(
                         output_log = []
                         async for follow_msg in ws:
                             f_data = json.loads(follow_msg)
+                            if f_data.get("error_code") or f_data.get("type") == "error":
+                                return format_ws_error(f_data, prefix="Ошибка онлайн-переименования")
                             if f_data.get("message_id") != follow_id:
                                 continue
                             f_event = f_data.get("event")
@@ -1192,7 +1499,7 @@ async def migrate_device_config(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 16 (P1): Автоматическая миграция устаревшего YAML синтаксиса ESPHome.
+    Инструмент 10 (P1): Автоматическая миграция устаревшего YAML синтаксиса ESPHome.
 
     Анализирует YAML на наличие устаревших директив и ключевых слов (services -> actions,
     clk_mode -> clk, rgb_order -> channel_colors, rp2040: -> rp2: и др.), получает дифференциальный
@@ -1385,7 +1692,7 @@ async def search_components(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 18 (P1): Поиск и исследование каталога компонентов ESPHome (>940 компонентов).
+    Инструмент 11 (P1): Поиск и исследование каталога компонентов ESPHome (>940 компонентов).
 
     Позволяет агенту находить компоненты, датчики, дисплеи и приводы, узнавать их зависимости
     (i2c, spi, uart), ограничения шин, ссылки на документацию, подробную схему настроек
@@ -1736,11 +2043,12 @@ async def manage_secrets(
     ssid: str = "",
     psk: str = "",
     overwrite: bool = True,
+    password: str = "",
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 19 (P1): Безопасное управление секретами и реквизитами Wi-Fi (secrets.yaml).
+    Инструмент 12 (P1): Безопасное управление секретами и реквизитами Wi-Fi (secrets.yaml).
 
     Позволяет агенту просматривать список существующих ключей секретов (без раскрытия
     приватных значений), атомарно добавлять/обновлять секреты и настраивать Wi-Fi реквизиты.
@@ -1748,19 +2056,20 @@ async def manage_secrets(
     Параметр action поддерживает:
       - "list"     — просмотр списка ключей существующих секретов (значения скрыты)
       - "set"      — запись/обновление секрета по ключу (key) и значению (value)
-      - "set_wifi" — быстрая настройка общих реквизитов Wi-Fi (ssid, psk)
+      - "set_wifi" — быстрая настройка общих реквизитов Wi-Fi (ssid, password / алиас psk)
 
     Политика безопасности:
       - Значения секретов (пароли, токены) НИКОГДА не возвращаются в ответах инструмента
         и не выводятся в логи MCP-сервера.
-      - В логах параметры маскируются: value='***', psk='***'.
+      - В логах параметры маскируются: value='***', password='***', psk='***'.
 
     Параметры:
       - key:       имя ключа секрета (для action="set", например "mqtt_broker_password")
       - value:     значение секрета (для action="set")
       - ssid:      имя сети Wi-Fi (для action="set_wifi")
-      - psk:       пароль сети Wi-Fi (для action="set_wifi")
+      - psk:       алиас пароля сети Wi-Fi для обратной совместимости (для action="set_wifi")
       - overwrite: разрешить перезапись существующего ключа при action="set" (False = create-if-absent, по умолчанию True)
+      - password:  пароль сети Wi-Fi (предпочтительный параметр для action="set_wifi", соответствует API config/set_wifi_credentials)
       - host:      хост сервера ESPHome
       - port:      сетевой порт WebSocket API ESPHome
     """
@@ -1783,13 +2092,14 @@ async def manage_secrets(
     elif action == "set_wifi":
         if not ssid:
             return "Ошибка: для действия 'set_wifi' необходимо указать параметр 'ssid' (имя сети Wi-Fi)."
+        wifi_password = password if password != "" else psk
         command = "config/set_wifi_credentials"
-        args = {"ssid": ssid, "psk": psk}
+        args = {"ssid": ssid, "password": wifi_password}
 
     # Безопасное логирование без раскрытия паролей/токенов
     log_value = "***" if value else ""
-    log_psk = "***" if psk else ""
-    logger.info(f"manage_secrets: action={action!r}, key={key!r}, value={log_value!r}, ssid={ssid!r}, psk={log_psk!r}")
+    log_psk = "***" if (psk or password) else ""
+    logger.info(f"manage_secrets: action={action!r}, key={key!r}, value={log_value!r}, ssid={ssid!r}, password={log_psk!r}")
 
     try:
         async with websockets.connect(url, ping_interval=None) as ws:
@@ -1846,17 +2156,18 @@ async def get_host_info(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 20 (P1/P2): Информация о хосте ESPHome, версиях, портах и настройках дашборда.
+    Инструмент 13 (P1/P2): Информация о хосте ESPHome, версиях, портах, диске и настройках дашборда.
 
     Параметр action поддерживает:
       - "version"         — получение версии бэкенда Device Builder и ESPHome Core (config/version)
       - "serial_ports"    — список обнаруженных физических USB-Serial адаптеров на хосте (config/serial_ports)
       - "preferences"     — получение настроек пользователя и интерфейса дашборда (config/get_preferences)
       - "set_preferences" — частичное обновление настроек дашборда (config/set_preferences, требует preferences)
-      - "all"             — полная сводка (версии + список Serial-портов + настройки)
+      - "disk_usage"      — сводка использования диска хоста из initial_state (subscribe_events: сборки, тулчейны, кэш, конфиги)
+      - "all"             — полная сводка (версии + список Serial-портов + настройки + использование диска)
 
     Параметры:
-      - action:      действие ("version", "serial_ports", "preferences", "set_preferences", "all")
+      - action:      действие ("version", "serial_ports", "preferences", "set_preferences", "disk_usage", "all")
       - preferences: словарь настроек для "set_preferences" (theme, dashboard_view, version_history_enabled и др.)
       - host:        хост сервера ESPHome
       - port:        сетевой порт WebSocket API ESPHome
@@ -1864,9 +2175,9 @@ async def get_host_info(
     url = get_ws_url(host, port)
     action = action.strip().lower()
 
-    valid_actions = ("version", "serial_ports", "ports", "preferences", "prefs", "set_preferences", "set_prefs", "all")
+    valid_actions = ("version", "serial_ports", "ports", "preferences", "prefs", "set_preferences", "set_prefs", "disk_usage", "disk", "all")
     if action not in valid_actions:
-        return f"Ошибка: неизвестное действие '{action}'. Допустимые: version, serial_ports, preferences, set_preferences, all."
+        return f"Ошибка: неизвестное действие '{action}'. Допустимые: version, serial_ports, preferences, set_preferences, disk_usage, all."
 
     if action in ("set_preferences", "set_prefs") and (preferences is None or not isinstance(preferences, dict)):
         return "Ошибка: для действия 'set_preferences' необходимо указать словарь параметров 'preferences' (например: {'theme': 'dark'})."
@@ -1879,9 +2190,15 @@ async def get_host_info(
             if first_msg.get("requires_auth"):
                 return "Ошибка: ESPHome требует авторизацию, но MCP-сервер пока не поддерживает передачу паролей (requires_auth=true)."
 
-            ver_data = {}
-            ports_data = []
-            pref_data = {}
+            ver_data: dict = {}
+            ports_data: list = []
+            pref_data: dict = {}
+            disk_usage_data: dict | None = None
+            disk_usage_failed: bool = False
+            disk_error_msg: str = ""
+            ver_error_msg: str = ""
+            ports_error_msg: str = ""
+            pref_error_msg: str = ""
 
             # Запрашиваем version при необходимости
             if action in ("version", "all"):
@@ -1894,7 +2211,10 @@ async def get_host_info(
                 async for msg in ws:
                     d = json.loads(msg)
                     if d.get("message_id") == v_id:
-                        ver_data = d.get("result", {})
+                        if d.get("error_code"):
+                            ver_error_msg = format_ws_error(d, prefix="Ошибка config/version")
+                        elif isinstance(d.get("result"), dict):
+                            ver_data = d["result"]
                         break
 
             # Запрашиваем serial_ports при необходимости
@@ -1908,7 +2228,10 @@ async def get_host_info(
                 async for msg in ws:
                     d = json.loads(msg)
                     if d.get("message_id") == p_id:
-                        ports_data = d.get("result", [])
+                        if d.get("error_code"):
+                            ports_error_msg = format_ws_error(d, prefix="Ошибка config/serial_ports")
+                        elif isinstance(d.get("result"), list):
+                            ports_data = d["result"]
                         break
 
             # Запрашиваем get_preferences
@@ -1922,8 +2245,43 @@ async def get_host_info(
                 async for msg in ws:
                     d = json.loads(msg)
                     if d.get("message_id") == pref_id:
-                        pref_data = d.get("result", {})
+                        if d.get("error_code"):
+                            pref_error_msg = format_ws_error(d, prefix="Ошибка config/get_preferences")
+                        elif isinstance(d.get("result"), dict):
+                            pref_data = d["result"]
                         break
+
+            # Запрашиваем disk_usage через subscribe_events -> initial_state
+            if action in ("disk_usage", "disk", "all"):
+                disk_id = "host_disk_1"
+                await ws.send(json.dumps({
+                    "command": "subscribe_events",
+                    "message_id": disk_id,
+                    "args": {}
+                }))
+                try:
+                    deadline = asyncio.get_event_loop().time() + 5.0
+                    while True:
+                        remaining = deadline - asyncio.get_event_loop().time()
+                        if remaining <= 0:
+                            disk_error_msg = "Таймаут ожидания initial_state от subscribe_events."
+                            break
+                        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                        d = json.loads(raw)
+                        if d.get("message_id") != disk_id:
+                            continue
+                        if d.get("error_code") or d.get("type") == "error":
+                            disk_error_msg = format_ws_error(d, prefix="Ошибка subscribe_events")
+                            break
+                        if d.get("event") == "initial_state":
+                            state_payload = d.get("data", {}) or {}
+                            if isinstance(state_payload, dict):
+                                if isinstance(state_payload.get("disk_usage"), dict):
+                                    disk_usage_data = state_payload["disk_usage"]
+                                disk_usage_failed = bool(state_payload.get("disk_usage_failed", False))
+                            break
+                except asyncio.TimeoutError:
+                    disk_error_msg = "Таймаут ожидания initial_state от subscribe_events."
 
             # Записываем set_preferences
             if action in ("set_preferences", "set_prefs"):
@@ -1935,7 +2293,7 @@ async def get_host_info(
                 }))
                 data = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                 if data.get("error_code"):
-                    return f"Ошибка сохранения настроек дашборда: {data.get('details', data)}"
+                    return format_ws_error(data, prefix="Ошибка сохранения настроек дашборда")
                 updated_pref = data.get("result", {}) or {}
                 return (
                     f"### ✅ Настройки дашборда ESPHome успешно обновлены (config/set_preferences):\n\n"
@@ -1944,46 +2302,78 @@ async def get_host_info(
 
             output = []
             if action in ("version", "all"):
-                srv_ver = ver_data.get("server_version", "N/A")
-                core_ver = ver_data.get("esphome_version", "N/A")
                 output.append("### Информация о сервере ESPHome:\n")
-                output.append(f"- **ESPHome Core Version:** `{core_ver}`")
-                output.append(f"- **Device Builder Backend:** `{srv_ver}`")
+                if ver_error_msg:
+                    output.append(f"- ⚠️ {ver_error_msg}")
+                else:
+                    srv_ver = ver_data.get("server_version", "N/A")
+                    core_ver = ver_data.get("esphome_version", "N/A")
+                    output.append(f"- **ESPHome Core Version:** `{core_ver}`")
+                    output.append(f"- **Device Builder Backend:** `{srv_ver}`")
 
             if action in ("serial_ports", "ports", "all"):
                 if output:
                     output.append("\n---\n")
-                output.append(f"### Подключенные USB-Serial порты хоста ({len(ports_data)} шт.):\n")
-                if not ports_data:
-                    output.append("Физические USB-Serial адаптеры не обнаружены на хосте.")
+                if ports_error_msg:
+                    output.append("### Подключенные USB-Serial порты хоста:\n")
+                    output.append(f"- ⚠️ {ports_error_msg}")
                 else:
-                    for p in ports_data:
-                        port_name = p.get("port", "N/A")
-                        desc = p.get("description", "")
-                        hwid = p.get("hwid", "")
-                        output.append(f"- **`{port_name}`**: {desc}")
-                        if hwid:
-                            output.append(f"  *HWID:* `{hwid}`")
+                    output.append(f"### Подключенные USB-Serial порты хоста ({len(ports_data)} шт.):\n")
+                    if not ports_data:
+                        output.append("Физические USB-Serial адаптеры не обнаружены на хосте.")
+                    else:
+                        for p in ports_data:
+                            port_name = p.get("port", "N/A")
+                            desc = p.get("description", "")
+                            hwid = p.get("hwid", "")
+                            output.append(f"- **`{port_name}`**: {desc}")
+                            if hwid:
+                                output.append(f"  *HWID:* `{hwid}`")
 
             if action in ("preferences", "prefs", "all"):
                 if output:
                     output.append("\n---\n")
                 output.append("### ⚙️ Настройки интерфейса дашборда (config/get_preferences):\n")
-                theme = pref_data.get("theme", "default")
-                dash_view = pref_data.get("dashboard_view", "cards")
-                exp_lvl = pref_data.get("experience_level", "N/A")
-                ver_hist = pref_data.get("version_history_enabled", True)
-                rem_comp = pref_data.get("remote_compute_only", False)
-                dev_layout = pref_data.get("device_editor_layout", "yaml")
-                sec_layout = pref_data.get("secrets_editor_layout", "visual")
+                if pref_error_msg:
+                    output.append(f"- ⚠️ {pref_error_msg}")
+                else:
+                    theme = pref_data.get("theme", "default")
+                    dash_view = pref_data.get("dashboard_view", "cards")
+                    exp_lvl = pref_data.get("experience_level", "N/A")
+                    ver_hist = pref_data.get("version_history_enabled", True)
+                    rem_comp = pref_data.get("remote_compute_only", False)
+                    dev_layout = pref_data.get("device_editor_layout", "yaml")
+                    sec_layout = pref_data.get("secrets_editor_layout", "visual")
 
-                output.append(f"- **Тема оформления:** `{theme}`")
-                output.append(f"- **Режим отображения дашборда:** `{dash_view}`")
-                output.append(f"- **Уровень опыта (experience_level):** `{exp_lvl}`")
-                output.append(f"- **Автоматическая история версий Git:** `{'Включена' if ver_hist else 'Отключена'}`")
-                output.append(f"- **Только удаленные вычисления (remote_compute_only):** `{rem_comp}`")
-                output.append(f"- **Раскладка редактора устройств:** `{dev_layout}`")
-                output.append(f"- **Раскладка редактора секретов:** `{sec_layout}`")
+                    output.append(f"- **Тема оформления:** `{theme}`")
+                    output.append(f"- **Режим отображения дашборда:** `{dash_view}`")
+                    output.append(f"- **Уровень опыта (experience_level):** `{exp_lvl}`")
+                    output.append(f"- **Автоматическая история версий Git:** `{'Включена' if ver_hist else 'Отключена'}`")
+                    output.append(f"- **Только удаленные вычисления (remote_compute_only):** `{rem_comp}`")
+                    output.append(f"- **Раскладка редактора устройств:** `{dev_layout}`")
+                    output.append(f"- **Раскладка редактора секретов:** `{sec_layout}`")
+
+            if action in ("disk_usage", "disk", "all"):
+                if output:
+                    output.append("\n---\n")
+                output.append("### 💾 Использование диска ESPHome (subscribe_events → initial_state):\n")
+                if disk_error_msg:
+                    output.append(f"- ⚠️ {disk_error_msg}")
+                elif disk_usage_failed:
+                    output.append("- ⚠️ Сервер сообщил об ошибке замера диска (`disk_usage_failed: true`).")
+                elif not disk_usage_data:
+                    output.append("- ℹ️ Первичный замер диска ещё выполняется сервером (обычно занимает до ~30 сек после старта).")
+                else:
+                    output.append(f"- **Всего на разделе:** {_format_bytes(disk_usage_data.get('total_bytes', 0))}")
+                    output.append(f"- **Свободно:** {_format_bytes(disk_usage_data.get('free_bytes', 0))}")
+                    output.append(f"- **Сборки (`builds_bytes`):** {_format_bytes(disk_usage_data.get('builds_bytes', 0))}")
+                    output.append(f"- **Удалённые сборки (`remote_builds_bytes`):** {_format_bytes(disk_usage_data.get('remote_builds_bytes', 0))}")
+                    output.append(f"- **Тулчейны (`toolchains_bytes`):** {_format_bytes(disk_usage_data.get('toolchains_bytes', 0))}")
+                    output.append(f"- **Кэш (`cache_bytes`):** {_format_bytes(disk_usage_data.get('cache_bytes', 0))}")
+                    output.append(f"- **Конфигурации (`config_bytes`):** {_format_bytes(disk_usage_data.get('config_bytes', 0))}")
+                    measured_at = disk_usage_data.get("measured_at")
+                    if measured_at is not None:
+                        output.append(f"- **Время замера (Unix timestamp):** `{measured_at}`")
 
             return "\n".join(output)
 
@@ -2008,7 +2398,7 @@ async def get_board_info(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 10 (P1): Получение информации о платах из каталога ESPHome.
+    Инструмент 14 (P1): Получение информации о платах из каталога ESPHome.
 
     Параметр action поддерживает следующие действия:
       - "list"        — поиск/список плат (с фильтрами query, platform, variant, mcu, tag, limit, offset)
@@ -2174,7 +2564,7 @@ async def manage_build_jobs(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 11 (P1): Управление очередью компиляции и сборки устройств ESPHome.
+    Инструмент 15 (P1): Управление очередью компиляции и сборки устройств ESPHome.
 
     Параметр action поддерживает следующие действия:
       - "list"           — список задач (с фильтрацией по status_filter и/или configuration)
@@ -2182,6 +2572,7 @@ async def manage_build_jobs(
       - "cancel"         — отменить задачу (требует job_id)
       - "clean"          — очистить каталог сборки конкретного устройства (требует configuration)
       - "reset_env"      — глобальный сброс .esphome/ (PlatformIO, external_components, build)
+      - "prune_env"      — щадящая очистка неиспользуемого кэша сборок через esphome prune (требует ESPHome >= 2026.12.0)
       - "clear"          — очистить историю завершенных задач из памяти (опционально status_filter)
       - "clear_queued"   — отменить отложенное обновление устройства (deferred install, требует configuration)
       - "analyze_memory" — компиляция и анализ расхода памяти RAM и Flash устройства (firmware/analyze_memory, требует configuration)
@@ -2197,7 +2588,7 @@ async def manage_build_jobs(
     msg_id = "build_jobs_1"
     action = action.strip().lower()
 
-    valid_actions = ("list", "get", "cancel", "clean", "reset_env", "clear", "clear_queued", "analyze_memory")
+    valid_actions = ("list", "get", "cancel", "clean", "reset_env", "prune_env", "clear", "clear_queued", "analyze_memory")
     if action not in valid_actions:
         return f"Ошибка: неизвестное действие '{action}'. Допустимые: {', '.join(valid_actions)}."
 
@@ -2236,6 +2627,9 @@ async def manage_build_jobs(
     elif action == "reset_env":
         command = "firmware/reset_build_env"
         args = {}
+    elif action == "prune_env":
+        command = "firmware/prune_build_env"
+        args = {}
     elif action == "clear":
         command = "firmware/clear"
         args = {}
@@ -2259,14 +2653,14 @@ async def manage_build_jobs(
                 "args": args
             }))
 
-            # clean, reset_env и analyze_memory запускают Job — нужно ждать Job-result
-            if action in ("clean", "reset_env", "analyze_memory"):
+            # clean, reset_env, prune_env и analyze_memory запускают Job — нужно ждать Job-result
+            if action in ("clean", "reset_env", "prune_env", "analyze_memory"):
                 job_id_from_resp = None
                 while True:
                     res_raw = await ws.recv()
                     res_data = json.loads(res_raw)
-                    if res_data.get("error_code"):
-                        return f"Ошибка команды {action!r}: {res_data.get('details', res_data)}"
+                    if res_data.get("error_code") or res_data.get("type") == "error":
+                        return format_ws_error(res_data, prefix=f"Ошибка команды {action!r}")
                     if res_data.get("message_id") == msg_id and "result" in res_data:
                         r = res_data["result"]
                         if r is None:
@@ -2287,6 +2681,8 @@ async def manage_build_jobs(
                 follow_log = []
                 async for message in ws:
                     fdata = json.loads(message)
+                    if fdata.get("error_code") or fdata.get("type") == "error":
+                        return format_ws_error(fdata, prefix=f"Ошибка отслеживания задачи {action!r}")
                     if fdata.get("message_id") != follow_id:
                         continue
                     event = fdata.get("event")
@@ -2303,7 +2699,12 @@ async def manage_build_jobs(
                             tail = "\n".join(follow_log[-60:])
                             return f"### 📊 Анализ расхода памяти для `{config_clean}` ({status_str}):\n\n```text\n{tail}\n```"
                         tail = "\n".join(follow_log[-20:])
-                        label = "очистку сборки" if action == "clean" else "сброс build-окружения"
+                        label_map = {
+                            "clean": "очистку сборки",
+                            "reset_env": "сброс build-окружения",
+                            "prune_env": "очистку кэша сборок (esphome prune)",
+                        }
+                        label = label_map.get(action, action)
                         return f"Статус ({label}): {status_str}\n\nЛог:\n{tail}"
 
             async for message in ws:
@@ -2381,7 +2782,7 @@ async def batch_compile_and_flash(
     api_port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 12 (P2): Пакетная компиляция и/или прошивка нескольких устройств ESPHome.
+    Инструмент 16 (P2): Пакетная компиляция и/или прошивка нескольких устройств ESPHome.
 
     Параметр action поддерживает:
       - "compile" — пакетная компиляция без прошивки (firmware/compile_bulk)
@@ -2470,7 +2871,7 @@ async def archive_devices(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 13 (P2): Архивация и восстановление устройств ESPHome.
+    Инструмент 17 (P2): Архивация и восстановление устройств ESPHome.
 
     Параметр action поддерживает следующие действия:
       - "archive"   — мягкое удаление: перемещение YAML в archive/, очистка сборки (обратимо)
@@ -2489,6 +2890,7 @@ async def archive_devices(
     if action in ("archive", "unarchive", "purge") and not configuration:
         return f"Ошибка: для действия '{action}' необходимо указать параметр configuration."
 
+    cfg_clean = resolve_configuration(configuration) if configuration else ""
     command_map = {
         "archive":   "devices/archive",
         "unarchive": "devices/unarchive",
@@ -2496,12 +2898,12 @@ async def archive_devices(
         "purge":     "devices/delete_archived",
     }
     command = command_map[action]
-    args = {"configuration": configuration} if action != "list" else {}
+    args = {"configuration": cfg_clean} if action != "list" else {}
 
     url = get_ws_url(host, port)
     msg_id = "archive_dev_1"
 
-    logger.info(f"archive_devices: action={action!r}, configuration={configuration!r}")
+    logger.info(f"archive_devices: action={action!r}, configuration={cfg_clean!r}")
     try:
         async with websockets.connect(url, ping_interval=None) as ws:
             first_msg_raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
@@ -2520,16 +2922,16 @@ async def archive_devices(
                 if data.get("message_id") != msg_id:
                     continue
                 if data.get("error_code"):
-                    return f"Ошибка команды {action!r}: {data.get('details', data)}"
+                    return format_ws_error(data, prefix=f"Ошибка команды {action!r}")
 
                 result = data.get("result")
 
                 if action == "archive":
-                    return f"✅ Устройство `{configuration}` перемещено в архив (мягкое удаление)."
+                    return f"✅ Устройство `{cfg_clean}` перемещено в архив (мягкое удаление)."
                 elif action == "unarchive":
-                    return f"✅ Устройство `{configuration}` восстановлено из архива."
+                    return f"✅ Устройство `{cfg_clean}` восстановлено из архива."
                 elif action == "purge":
-                    return f"✅ Архивная конфигурация `{configuration}` окончательно удалена."
+                    return f"✅ Архивная конфигурация `{cfg_clean}` окончательно удалена."
                 elif action == "list":
                     devices = result if isinstance(result, list) else []
                     if not devices:
@@ -2559,7 +2961,7 @@ async def manage_device_labels(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 14 (P2): Управление метками (тегами) устройств ESPHome.
+    Инструмент 18 (P2): Управление метками (тегами) устройств ESPHome.
 
     Заменяет текущий набор меток устройства на указанный.
     Передайте пустой список [] для удаления всех меток.
@@ -2568,10 +2970,11 @@ async def manage_device_labels(
       - configuration: имя YAML-файла устройства (например "test.yaml")
       - label_ids:     список идентификаторов меток для установки (например ["room:living_room"])
     """
+    cfg_clean = resolve_configuration(configuration)
     url = get_ws_url(host, port)
     msg_id = "set_labels_1"
 
-    logger.info(f"manage_device_labels: configuration={configuration!r}, labels={label_ids}")
+    logger.info(f"manage_device_labels: configuration={cfg_clean!r}, labels={label_ids}")
     try:
         async with websockets.connect(url, ping_interval=None) as ws:
             first_msg_raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
@@ -2582,7 +2985,7 @@ async def manage_device_labels(
             await ws.send(json.dumps({
                 "command": "devices/set_labels",
                 "message_id": msg_id,
-                "args": {"configuration": configuration, "label_ids": label_ids}
+                "args": {"configuration": cfg_clean, "label_ids": label_ids}
             }))
 
             async for message in ws:
@@ -2590,15 +2993,15 @@ async def manage_device_labels(
                 if data.get("message_id") != msg_id:
                     continue
                 if data.get("error_code"):
-                    return f"Ошибка установки меток: {data.get('details', data)}"
+                    return format_ws_error(data, prefix="Ошибка установки меток")
 
                 result = data.get("result", {}) or {}
                 applied = result.get("labels", label_ids)
                 if label_ids:
                     labels_str = ", ".join(f"`{l}`" for l in (applied if applied else label_ids))
-                    return f"✅ Метки устройства `{configuration}` обновлены: {labels_str}"
+                    return f"✅ Метки устройства `{cfg_clean}` обновлены: {labels_str}"
                 else:
-                    return f"✅ Все метки устройства `{configuration}` удалены."
+                    return f"✅ Все метки устройства `{cfg_clean}` удалены."
 
     except Exception as e:
         error_msg = f"Критическая ошибка manage_device_labels ({url}): {str(e)}"
@@ -2616,7 +3019,7 @@ async def manage_labels(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 21 (P1): Управление глобальным каталогом меток устройств ESPHome.
+    Инструмент 19 (P1): Управление глобальным каталогом меток устройств ESPHome.
 
     Позволяет агенту создавать, редактировать, просматривать и удалять метки
     (теги) парка устройств с цветовой кодировкой (#RRGGBB).
@@ -2737,7 +3140,7 @@ async def batch_manage_devices(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 22 (P1): Пакетные операции над группой устройств (Bulk Operations).
+    Инструмент 20 (P1): Пакетные операции над группой устройств (Bulk Operations).
 
     Позволяет агенту массово удалять, архивировать или назначать метки сразу
     на множество устройств за один атомарный запрос.
@@ -2848,7 +3251,7 @@ async def troubleshoot_device(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 23 (P2): Глубокая диагностика сети и доступности устройств ESPHome.
+    Инструмент 21 (P2): Глубокая диагностика сети и доступности устройств ESPHome.
 
     Позволяет агенту выполнять детальную диагностику сетевой доступности устройств:
     одновременную проверку ICMP-пинга, DNS-резолвинга, mDNS/Zeroconf кэша и поиск сетевых аномалий,
@@ -3068,7 +3471,7 @@ async def manage_version_history(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 24 (P2): История версий конфигураций и откат изменений (Git Version History).
+    Инструмент 22 (P2): История версий конфигураций и откат изменений (Git Version History).
 
     Позволяет агенту просматривать историю изменений YAML-конфигураций ESPHome,
     получать diff между ревизиями, просматривать содержимое старых версий,
@@ -3339,7 +3742,7 @@ async def manage_automations(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 25 (P2): Управление AST автоматизаций ESPHome (визуальный редактор логики).
+    Инструмент 23 (P2): Управление AST автоматизаций ESPHome (визуальный редактор логики).
 
     Позволяет агенту инспектировать, парсить, валидировать, создавать, модифицировать
     и удалять блоки автоматизаций (on_press, on_turn_on, on_state, interval, script и др.)
@@ -3757,7 +4160,7 @@ async def get_firmware_binaries(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 26 (P2): Экспорт и скачивание скомпилированных артефактов прошивки (firmware/*).
+    Инструмент 24 (P2): Экспорт и скачивание скомпилированных артефактов прошивки (firmware/*).
 
     Позволяет получать список готовых бинарных артефактов (factory.bin, ota.bin, firmware.elf),
     генерировать временные одноразовые токены и скачивать бинарники на диск хоста.
@@ -3843,15 +4246,22 @@ async def get_firmware_binaries(
                 res = data.get("result", {}) or {}
                 token = res.get("token", "")
                 filename = res.get("filename") or target_file
+                expected_md5 = str(res.get("md5") or "").strip()
                 if not token:
                     return f"Ошибка: сервер не вернул токен для скачивания `{target_file}`."
 
                 download_url = f"{http_base}/api/firmware/download?token={token}"
 
                 if action == "token":
+                    md5_line = (
+                        f"- **MD5:** `{expected_md5}`\n"
+                        if expected_md5
+                        else "- **MD5:** *недоступен (для firmware.elf MD5 не вычисляется)*\n"
+                    )
                     return (
                         f"### 🔑 Токен и ссылка для скачивания `{filename}`:\n\n"
                         f"- **Имя файла:** `{filename}`\n"
+                        f"{md5_line}"
                         f"- **Токен авторизации:** `{token}`\n"
                         f"- **Ссылка для скачивания (HTTP GET):**\n"
                         f"  [{download_url}]({download_url})\n\n"
@@ -3859,33 +4269,51 @@ async def get_firmware_binaries(
                     )
 
                 elif action == "download":
-                    # Выполняем HTTP GET загрузку
-                    dest_path = save_path.strip() if save_path.strip() else os.path.join(os.getcwd(), filename)
+                    # Выполняем HTTP GET загрузку в отдельном потоке, чтобы не блокировать event loop
+                    safe_filename = os.path.basename(filename) or os.path.basename(target_file) or "firmware.bin"
+                    dest_path = save_path.strip() if save_path.strip() else os.path.join(os.getcwd(), safe_filename)
+
+                    def _fetch_binary(url_to_fetch: str) -> bytes:
+                        req = urllib.request.Request(url_to_fetch)
+                        with urllib.request.urlopen(req, timeout=30) as resp:
+                            return resp.read()
+
+                    binary_data = await asyncio.to_thread(_fetch_binary, download_url)
+
+                    actual_md5 = hashlib.md5(binary_data).hexdigest()
+                    sha256_hash = hashlib.sha256(binary_data).hexdigest()
+
+                    # Проверяем целостность до записи на диск, если сервер вернул expected_md5
+                    if expected_md5 and actual_md5.lower() != expected_md5.lower():
+                        return (
+                            f"Ошибка целостности при скачивании `{safe_filename}`: "
+                            f"контрольная сумма MD5 не совпала! Файл НЕ сохранён.\n"
+                            f"- **Ожидаемый MD5 (сервер):** `{expected_md5}`\n"
+                            f"- **Фактический MD5:** `{actual_md5}`"
+                        )
+
                     dest_dir = os.path.dirname(os.path.abspath(dest_path))
                     if dest_dir and not os.path.exists(dest_dir):
                         os.makedirs(dest_dir, exist_ok=True)
-
-                    req = urllib.request.Request(download_url)
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        binary_data = resp.read()
 
                     with open(dest_path, "wb") as f:
                         f.write(binary_data)
 
                     file_size = len(binary_data)
-                    sha256_hash = hashlib.sha256(binary_data).hexdigest()
-
                     size_str = f"{file_size:,} байт"
                     if file_size > 1024 * 1024:
                         size_str += f" ({file_size / (1024 * 1024):.2f} МБ)"
                     elif file_size > 1024:
                         size_str += f" ({file_size / 1024:.2f} КБ)"
 
+                    md5_status = f"`{actual_md5}` (✅ совпал с сервером)" if expected_md5 else f"`{actual_md5}` (сервер не передал MD5)"
+
                     return (
                         f"### 📥 Артефакт прошивки успешно скачан!\n\n"
-                        f"- **Файл:** `{filename}`\n"
+                        f"- **Файл:** `{safe_filename}`\n"
                         f"- **Сохранен в:** `{os.path.abspath(dest_path)}`\n"
                         f"- **Размер:** {size_str}\n"
+                        f"- **MD5:** {md5_status}\n"
                         f"- **SHA-256:** `{sha256_hash}`"
                     )
 
@@ -3916,7 +4344,7 @@ async def manage_remote_build(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 27 (P2): Управление распределенной кластерной компиляцией (Remote Build / Offloading).
+    Инструмент 25 (P2): Управление распределенной кластерной компиляцией (Remote Build / Offloading).
 
     Позволяет агенту мониторить состояние распределенной сборки, настраивать параметры offloading,
     получать identity узла, управлять окном сопряжения, выполнять сопряжение с удаленными узлами сборки (handshake Noise XX / fingerprint),
@@ -4028,6 +4456,64 @@ async def manage_remote_build(
                         p_status = p.get("status", "unknown")
                         p_name = p.get("name") or p.get("receiver_label") or "Remote Builder"
                         output.append(f"  - **{p_name}** (`{p_id}`): `{p_host}:{p_port}` | статус: `{p_status}`")
+
+                # Дополнительно читаем offloader-настройки и pairings (вкл. analyze_memory_supported) из initial_state
+                try:
+                    sub_id = "rb_offloader_init_1"
+                    await ws.send(json.dumps({
+                        "command": "subscribe_events",
+                        "message_id": sub_id,
+                        "args": {}
+                    }))
+                    init_state = None
+                    rb_deadline = asyncio.get_event_loop().time() + 3.0
+                    while True:
+                        rem = rb_deadline - asyncio.get_event_loop().time()
+                        if rem <= 0:
+                            break
+                        raw_sub = await asyncio.wait_for(ws.recv(), timeout=rem)
+                        sdata = json.loads(raw_sub)
+                        if sdata.get("message_id") == sub_id and sdata.get("event") == "initial_state":
+                            init_state = sdata.get("data", {}) or {}
+                            break
+                        if sdata.get("message_id") == sub_id and sdata.get("error_code"):
+                            break
+
+                    if isinstance(init_state, dict):
+                        rb_en = init_state.get("remote_builds_enabled")
+                        v_policy = init_state.get("version_match_policy")
+                        inc_local = init_state.get("include_local_in_pool")
+                        pairings = init_state.get("pairings")
+                        if rb_en is not None or v_policy is not None or inc_local is not None or pairings is not None:
+                            output.append("\n#### Настройки планировщика Offloader (из `initial_state`):")
+                            if rb_en is not None:
+                                output.append(f"- **Удалённые сборки (`remote_builds_enabled`):** `{rb_en}`")
+                            if v_policy is not None:
+                                output.append(f"- **Политика версий (`version_match_policy`):** `{v_policy}`")
+                            if inc_local is not None:
+                                output.append(f"- **Локальный узел в пуле (`include_local_in_pool`):** `{inc_local}`")
+                        if isinstance(pairings, list):
+                            output.append(f"- **Сопряжения Offloader (`pairings`, {len(pairings)} шт.):**")
+                            if not pairings:
+                                output.append("  *(список сопряжений пуст)*")
+                            for pr in pairings:
+                                if not isinstance(pr, dict):
+                                    continue
+                                pr_label = pr.get("receiver_label") or pr.get("hostname") or "Remote Build Server"
+                                pr_host = pr.get("hostname") or "N/A"
+                                pr_port = pr.get("port") or 6052
+                                pr_pin = pr.get("pin_sha256") or "N/A"
+                                pr_status = pr.get("status", "unknown")
+                                pr_en = pr.get("enabled", False)
+                                pr_ver = pr.get("esphome_version") or "неизвестно"
+                                pr_mem = "✅" if pr.get("analyze_memory_supported") else "❌"
+                                output.append(
+                                    f"  - **{pr_label}** (`{pr_host}:{pr_port}`) | pin: `{pr_pin}` | "
+                                    f"статус: `{pr_status}` | enabled: `{pr_en}` | ESPHome: `{pr_ver}` | "
+                                    f"analyze_memory_supported: {pr_mem}"
+                                )
+                except Exception:
+                    pass
 
                 return "\n".join(output)
 
@@ -4155,10 +4641,14 @@ async def manage_remote_build(
                     return f"Ошибка запроса сопряжения с `{t_host}:{t_port}`: {data.get('details', data)}"
 
                 res = data.get("result", {}) or {}
+                mem_line = ""
+                if isinstance(res, dict) and "analyze_memory_supported" in res:
+                    mem_icon = "✅" if res.get("analyze_memory_supported") else "❌"
+                    mem_line = f"\n- **Поддержка analyze_memory (`analyze_memory_supported`):** {mem_icon}"
                 return (
                     f"### 🚀 Запрос на сопряжение с `{t_host}:{t_port}` успешно отправлен!\n\n"
                     f"- **Fingerprint (pin_sha256):** `{target_pin}`\n"
-                    f"- **Имя узла:** `{r_label}`\n"
+                    f"- **Имя узла:** `{r_label}`{mem_line}\n"
                     f"- **Ответ сервера:** `{res if res else 'OK'}`"
                 )
 
@@ -4269,9 +4759,14 @@ async def manage_remote_build(
                 }))
                 data = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                 if data.get("error_code"):
-                    return f"Ошибка переключения активности сопряжения для pin_sha256 `{effective_pin}`: {data.get('details', data)}"
+                    return format_ws_error(data, prefix=f"Ошибка переключения активности сопряжения для pin_sha256 `{effective_pin}`")
+                res = data.get("result", {}) or {}
+                mem_note = ""
+                if isinstance(res, dict) and "analyze_memory_supported" in res:
+                    mem_icon = "✅" if res.get("analyze_memory_supported") else "❌"
+                    mem_note = f"\n- **Поддержка analyze_memory (`analyze_memory_supported`):** {mem_icon}"
                 status_str = "включена" if is_en else "отключена"
-                return f"### ✅ Автоматическая маршрутизация сборок для узла `{effective_pin}` успешно {status_str} (remote_build/set_pairing_enabled)."
+                return f"### ✅ Автоматическая маршрутизация сборок для узла `{effective_pin}` успешно {status_str} (remote_build/set_pairing_enabled).{mem_note}"
 
     except Exception as e:
         error_msg = f"Критическая ошибка manage_remote_build ({url}): {str(e)}"
@@ -4289,7 +4784,7 @@ async def authenticate_esphome(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 15 (P2): Управление аутентификацией и сессиями на ESPHome-сервере.
+    Инструмент 26 (P2): Управление аутентификацией и сессиями на ESPHome-сервере.
 
     Параметр action поддерживает:
       - "login"   — вход в систему по логину/паролю или токену (auth/login)
@@ -4457,7 +4952,8 @@ async def resource_devices() -> str:
                         "board": dev.get("board", runtime.get("board", "")),
                         "platform": dev.get("platform", runtime.get("platform", "")),
                         "has_pending_changes": dev.get("has_pending_changes", False),
-                        "labels": dev.get("labels", [])
+                        "labels": dev.get("labels", []),
+                        "load_error": str(dev.get("load_error") or "")
                     })
 
                 return json.dumps({
@@ -4642,8 +5138,8 @@ def prompt_troubleshoot_offline_device(configuration: str) -> str:
      * Резолвится ли имя хоста через локальный DNS и через mDNS Zeroconf?
      * Нет ли расхождения между кэшированным IP и текущим адресом?
 2. **Анализ истории версий и недавних правок (Git History):**
-   - Проверь историю коммитов через `manage_version_history(action="list_versions", configuration="{cfg}", max_count=5)`.
-   - Проверь последний diff через `manage_version_history(action="get_diff", configuration="{cfg}")`: какие правки вносились в Wi-Fi, статические IP, шины или интервалы опроса перед сбоем?
+   - Проверь историю коммитов через `manage_version_history(action="log", configuration="{cfg}", max_count=5)`.
+   - Проверь последний diff через `manage_version_history(action="diff", configuration="{cfg}")`: какие правки вносились в Wi-Fi, статические IP, шины или интервалы опроса перед сбоем?
 3. **Анализ логов и дампов паники:**
    - Если устройство перезагружается в Bootloop, запроси логи запуска через `stream_device_logs(configuration="{cfg}", duration_seconds=5, no_states=True)`.
    - При обнаружении паники ядра (Guru Meditation / Fatal exception) расшифруй дамп через `decode_crash_backtrace(configuration="{cfg}", lines=...)`.
@@ -4666,7 +5162,7 @@ def prompt_safe_firmware_upgrade(configuration: str, target_port: str = "OTA") -
    - Проверь доступность устройства через `troubleshoot_device(action="probe", configuration="{cfg}")` или `list_devices`.
    - Убедись, что узел находится онлайн и уровень сигнала Wi-Fi достаточен для устойчивой OTA-передачи.
 2. **Фиксация точки отката (Safety Snapshot):**
-   - Убедись, что текущее рабочее состояние зафиксировано в истории: `manage_version_history(action="list_versions", configuration="{cfg}")`.
+   - Убедись, что текущее рабочее состояние зафиксировано в истории: `manage_version_history(action="log", configuration="{cfg}")`.
 3. **Валидация YAML-конфигурации:**
    - Запусти валидацию через `validate_yaml(configuration="{cfg}")`.
    - При наличии устаревших директив проведи автомиграцию синтаксиса через `migrate_device_config(configuration="{cfg}")`.
@@ -4999,7 +5495,7 @@ async def validate_hardware_pinout(
     port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 28 (Phase 5.1.1): Интеллектуальный аппаратный аудит распиновки GPIO и коллизий шин.
+    Инструмент 27 (Phase 5.1.1): Интеллектуальный аппаратный аудит распиновки GPIO и коллизий шин.
 
     Проверяет YAML-конфигурацию на критические аппаратные конфликты:
       - Зарезервированные пины SPI Flash памяти (GPIO6-GPIO11 на ESP32)
@@ -5322,7 +5818,7 @@ async def flash_canary_ota(
     api_port: int = DEFAULT_PORT
 ) -> str:
     """
-    Инструмент 29 (Phase 5.3.1): Безопасная Canary OTA-прошивка со сторожевым мониторингом запуска и авто-откатом при Bootloop.
+    Инструмент 28 (Phase 5.3.1): Безопасная Canary OTA-прошивка со сторожевым мониторингом запуска и авто-откатом при Bootloop.
 
     Реализует защищенный конвейер обновления микроконтроллеров ESPHome:
       1. Снятие контрольного снимка (Baseline Snapshot): сохранение исходного рабочего YAML через devices/get_config.
@@ -5474,19 +5970,198 @@ async def flash_canary_ota(
 
 
 @mcp.tool()
+async def manage_package_files(
+    action: str,
+    path: str = "",
+    new_path: str = "",
+    content: str = "",
+    configuration: str = "",
+    skip: list[str] | None = None,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT
+) -> str:
+    """
+    Инструмент 29 (API 2026.12): Управление package-YAML файлами в подпапках и графом зависимостей (files/*).
+
+    Параметр action поддерживает:
+      - "list"         — список всех package-файлов в подпапках (files/list_packages)
+      - "create"       — создание нового package-файла (files/create, требует path и content)
+      - "delete"       — удаление package-файла с записью в историю версий (files/delete, требует path)
+      - "rename"       — переименование пакета в той же папке с автообновлением !include (files/rename, требует path, new_path, опц. skip)
+      - "usage"        — обратный граф использования: какие устройства и файлы ссылаются на пакет (files/usage, требует path)
+      - "dependencies" — прямой граф зависимостей устройства (files/dependencies, требует configuration)
+
+    Ограничения ESPHome API:
+      - Пакеты должны располагаться в подпапках config_dir, кроме devices/, archive/, скрытых папок и файлов secrets*.yaml.
+      - files/rename переименовывает файл только внутри текущей папки.
+
+    Параметры:
+      - action:        действие ("list", "create", "delete", "rename", "usage", "dependencies")
+      - path:          относительный POSIX-путь пакета (например "packages/common.yaml")
+      - new_path:      новый путь в той же папке для action="rename"
+      - content:       непустое YAML-содержимое для action="create"
+      - configuration: имя конфигурации устройства для action="dependencies" (например "test.yaml")
+      - skip:          список путей-ссылок, которые нужно пропустить при переписывании !include в action="rename"
+      - host:          хост сервера ESPHome
+      - port:          сетевой порт WebSocket API ESPHome
+    """
+    action = (action or "").strip().lower()
+    valid_actions = ("list", "create", "delete", "rename", "usage", "dependencies")
+    if action not in valid_actions:
+        return f"Ошибка: неизвестное действие '{action}'. Допустимые: {', '.join(valid_actions)}."
+
+    path_clean = (path or "").strip()
+    new_path_clean = (new_path or "").strip()
+    cfg_clean = resolve_configuration(configuration) if configuration else ""
+
+    if action == "create":
+        if not path_clean:
+            return "Ошибка: для действия 'create' необходимо указать параметр 'path'."
+        if not content or not content.strip():
+            return "Ошибка: для действия 'create' необходимо указать непустой параметр 'content'."
+        command = "files/create"
+        args: dict = {"path": path_clean, "content": content}
+    elif action == "delete":
+        if not path_clean:
+            return "Ошибка: для действия 'delete' необходимо указать параметр 'path'."
+        command = "files/delete"
+        args = {"path": path_clean}
+    elif action == "rename":
+        if not path_clean or not new_path_clean:
+            return "Ошибка: для действия 'rename' необходимо указать оба параметра: 'path' и 'new_path'."
+        command = "files/rename"
+        args = {"path": path_clean, "new_path": new_path_clean}
+        if skip is not None:
+            if not isinstance(skip, list):
+                return "Ошибка: параметр 'skip' должен быть списком строк."
+            args["skip"] = [str(s) for s in skip]
+    elif action == "usage":
+        if not path_clean:
+            return "Ошибка: для действия 'usage' необходимо указать параметр 'path'."
+        command = "files/usage"
+        args = {"path": path_clean}
+    elif action == "dependencies":
+        if not cfg_clean:
+            return "Ошибка: для действия 'dependencies' необходимо указать параметр 'configuration'."
+        command = "files/dependencies"
+        args = {"configuration": cfg_clean}
+    else:  # list
+        command = "files/list_packages"
+        args = {}
+
+    url = get_ws_url(host, port)
+    msg_id = "pkg_files_1"
+    logger.info(f"manage_package_files: action={action!r}, path={path_clean!r}, new_path={new_path_clean!r}, configuration={cfg_clean!r}")
+
+    try:
+        async with websockets.connect(url, ping_interval=None) as ws:
+            first_msg_raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+            first_msg = json.loads(first_msg_raw)
+            if first_msg.get("requires_auth"):
+                return "Ошибка: ESPHome требует авторизацию, но MCP-сервер пока не поддерживает передачу паролей (requires_auth=true)."
+
+            await ws.send(json.dumps({
+                "command": command,
+                "message_id": msg_id,
+                "args": args
+            }))
+
+            async for message in ws:
+                data = json.loads(message)
+                if data.get("message_id") != msg_id:
+                    continue
+                if data.get("error_code") or data.get("type") == "error":
+                    return format_ws_error(data, prefix=f"Ошибка команды {command}")
+
+                res = data.get("result")
+
+                if action == "list":
+                    items = res if isinstance(res, list) else []
+                    if not items:
+                        return "Package-файлы в подпапках не найдены (`files/list_packages`)."
+                    out = [f"### 📁 Package-YAML файлы ESPHome ({len(items)} шт.):\n"]
+                    for it in items:
+                        p = it.get("path", "") if isinstance(it, dict) else str(it)
+                        out.append(f"- `{p}`")
+                    return "\n".join(out)
+
+                elif action == "create":
+                    created_path = res.get("path", path_clean) if isinstance(res, dict) else path_clean
+                    return f"✅ Package-файл `{created_path}` успешно создан (`files/create`)."
+
+                elif action == "delete":
+                    return f"✅ Package-файл `{path_clean}` успешно удалён (`files/delete`)."
+
+                elif action == "rename":
+                    res_dict = res if isinstance(res, dict) else {}
+                    final_path = res_dict.get("path", new_path_clean)
+                    rewritten = res_dict.get("rewritten", []) or []
+                    unresolved = res_dict.get("unresolved", []) or []
+                    out = [
+                        f"### ✅ Package-файл переименован (`files/rename`): `{path_clean}` → `{final_path}`\n",
+                        f"- **Обновлены `!include` (`rewritten`, {len(rewritten)} шт.):** " + (", ".join(f"`{r}`" for r in rewritten) if rewritten else "нет"),
+                        f"- **Неразрешённые ссылки (`unresolved`, {len(unresolved)} шт.):** " + (", ".join(f"`{u}`" for u in unresolved) if unresolved else "нет"),
+                    ]
+                    return "\n".join(out)
+
+                elif action == "usage":
+                    res_dict = res if isinstance(res, dict) else {}
+                    used_by = res_dict.get("used_by", []) or []
+                    unknown = res_dict.get("unknown", []) or []
+                    referenced_by = res_dict.get("referenced_by", []) or []
+                    rewritable = res_dict.get("rewritable", []) or []
+                    unreadable = res_dict.get("unreadable", []) or []
+                    out = [
+                        f"### 🔗 Использование файла `{path_clean}` (`files/usage`):\n",
+                        f"- **Используется устройствами (`used_by`, {len(used_by)}):** " + (", ".join(f"`{x}`" for x in used_by) if used_by else "нет"),
+                        f"- **Устройства с неизвестным графом (`unknown`, {len(unknown)}):** " + (", ".join(f"`{x}`" for x in unknown) if unknown else "нет"),
+                        f"- **Прямые ссылки (`referenced_by`, {len(referenced_by)}):** " + (", ".join(f"`{x}`" for x in referenced_by) if referenced_by else "нет"),
+                        f"- **Переписываемые при rename (`rewritable`, {len(rewritable)}):** " + (", ".join(f"`{x}`" for x in rewritable) if rewritable else "нет"),
+                        f"- **Нечитаемые файлы (`unreadable`, {len(unreadable)}):** " + (", ".join(f"`{x}`" for x in unreadable) if unreadable else "нет"),
+                    ]
+                    return "\n".join(out)
+
+                elif action == "dependencies":
+                    res_dict = res if isinstance(res, dict) else {}
+                    files = res_dict.get("files", []) or []
+                    complete = bool(res_dict.get("complete", False))
+                    comp_str = "Да (полный граф)" if complete else "Нет (граф ещё не определён полностью)"
+                    out = [
+                        f"### 🧩 Зависимости устройства `{cfg_clean}` (`files/dependencies`):\n",
+                        f"- **Полнота графа (`complete`):** {comp_str}",
+                        f"- **Подключённые файлы ({len(files)} шт.):**",
+                    ]
+                    if not files:
+                        out.append("  *(зависимости отсутствуют)*")
+                    else:
+                        for f_item in files:
+                            out.append(f"  - `{f_item}`")
+                    return "\n".join(out)
+
+    except Exception as e:
+        error_msg = f"Критическая ошибка manage_package_files ({url}): {str(e)}"
+        logger.error(error_msg)
+        return error_msg
+
+
+@mcp.tool()
 async def get_server_version() -> str:
     """
-    Инструмент 28: Получение информации о версии MCP-сервера, протоколе, ресурсах и промптах.
+    Инструмент 30: Получение информации о версии MCP-сервера, протоколе, ресурсах и промптах.
 
     Возвращает текущую версию сервера (SemVer), статус компонентов, ресурсы и интерактивные промпты.
     """
+    try:
+        tools_count = len(mcp._tool_manager._tools)
+    except Exception:
+        tools_count = 30
     return (
         f"### ESPHome Local MCP Server\n"
         f"- **Версия сервера:** `v{__version__}`\n"
         f"- **Стандарт версионирования:** Semantic Versioning 2.0.0 (SemVer)\n"
         f"- **Хост по умолчанию:** `{DEFAULT_HOST}:{DEFAULT_PORT}`\n"
         f"- **Транспорт:** stdio\n"
-        f"- **Инструментов (Tools):** 29\n"
+        f"- **Инструментов (Tools):** {tools_count}\n"
         f"- **Контекстные ресурсы (Resources):** `esphome://devices`, `esphome://configs/{{configuration}}`, `esphome://components/{{component_id}}`, `esphome://boards/{{board_id}}`\n"
         f"- **Интерактивные промпты (Prompts):** `new_device_wizard`, `troubleshoot_offline_device`, `safe_firmware_upgrade`"
     )

@@ -11,6 +11,39 @@
 
 ---
 
+## [1.19.0] - 2026-12-31
+
+### Added (Актуализация API 2026.12 / Device Builder 1.30.2 — Этап 5)
+- **Новый инструмент `manage_package_files` (Инструмент №29, всего 30 инструментов)**:
+  - Полная поддержка новой группы команд `files/*`: `list` (`files/list_packages`), `create` (`files/create`), `delete` (`files/delete`), `rename` (`files/rename` с `skip`), `usage` (`files/usage`) и `dependencies` (`files/dependencies`).
+- **Щадящая очистка сборочного окружения (`manage_build_jobs(action="prune_env")`)**:
+  - Поддержка `firmware/prune_build_env` (`esphome prune`) с отслеживанием задачи через `firmware/follow_job` и диагностикой `precondition_failed` для ESPHome `< 2026.12.0`.
+- **Верификация целостности артефактов (`get_firmware_binaries`)**:
+  - Вывод поля `md5` в `action="token"` (с пояснением для `firmware.elf`, где `md5` отсутствует).
+  - В `action="download"`: неблокирующее скачивание через `asyncio.to_thread`, защита от path traversal (`os.path.basename`) и сверка `md5` до записи файла на диск.
+- **Поддержка подкаталогов `devices/` и `Device.load_error`**:
+  - Улучшена нормализация `resolve_configuration()` (`.strip()`, `./config/`, сохранение `devices/...`).
+  - Отображение `load_error` и пометки о локальной сборке для `devices/` в `list_devices`; добавление `load_error` в ресурс `esphome://devices`.
+- **Мониторинг диска (`get_host_info(action="disk_usage")`)**:
+  - Получение метрик `disk_usage` / `disk_usage_failed` из события `initial_state` подписки `subscribe_events` (также включено в `action="all"`).
+- **Метаданные offloader и код ошибки `no_compatible_peer`**:
+  - Хелпер `format_ws_error()` с диагностикой `no_compatible_peer`, `precondition_failed` и `already_exists`.
+  - В `manage_remote_build(action="get_settings")` добавлено чтение offloader-настроек и `pairings` (включая `analyze_memory_supported`) из `initial_state`; флаг также отображается в `request_pair` и `set_pairing_enabled`.
+- **Точечное CAS-редактирование YAML (`manage_device_config`)**:
+  - Параметры `with_hash` (для `action="get"`), `expected_hash` (для `update`/`edit`) и новое действие `action="edit"` с `edits=[{"old_text", "new_text"}]` (хелперы `compute_config_sha256` и `apply_config_edits`).
+- **Фильтрация логов (`stream_device_logs`)**:
+  - Параметры `level`, `tags` (до 20 шт.) и `max_lines` (хелпер `filter_esphome_log_line`), корректное завершение потока при `event="result"`.
+
+### Fixed
+- **Парсинг `ssl = false` в `load_env_config()`**: заменена цепочка `or` на `_first_not_none(...)`, чтобы явное `ssl = false` в `.env` не сбрасывалось в автоопределение.
+- **Аргумент `config/set_wifi_credentials` в `manage_secrets()`**: добавлен параметр `password` (с сохранением обратной совместимости через `psk`); в API теперь передаётся `password`.
+- **Зависание в `firmware/follow_job`**: добавлена проверка `error_code` / `type == "error"` в циклах отслеживания задач (`execute_ws_command`, `manage_build_jobs`, `manage_device_config(action="rename")`).
+- **Пропущенная нормализация путей**: добавлен вызов `resolve_configuration()` в `archive_devices` и `manage_device_labels`.
+- **Проверка ошибок в `get_host_info()`**: безопасная обработка `error_code` и не-dict/не-list ответов в `version`, `serial_ports` и `preferences`.
+- **Встроенные промпты и документация**: исправлены невалидные вызовы `list_versions` / `get_diff` в `prompt_troubleshoot_offline_device` и `prompt_safe_firmware_upgrade`, устаревшие примеры в `docs/ESPHOME_AGENT_GUIDE.md` и `README.md`, выровнена сквозная нумерация докстрингов `Инструмент 1`–`30` и динамический подсчёт инструментов в `get_server_version()`.
+- **Тесты**: добавлены 7 модульных и 3 интеграционных теста в `test/test_mcp_server.py`.
+
+---
 ## [1.18.0] - 2026-10-26
 
 ### Added (Актуализация API 2026.10 — Этап 4: Signed OTA, Friendly Name & Device Components)
