@@ -104,4 +104,4 @@ Strictly follow these rules whenever modifying [server.py](server.py):
 Follows global baseline `~/.gemini/config/rules/AGENTS.md`:
 - Commits & releases → `release-worker` (`git-release-workflow`, profile P5, `flash`).
 - Code edits & pytest/build runs → P4 subagent (`flash` for 1–2 files, `pro` for cross-module changes), `BypassSandbox: false`.
-- MCP verification → `mcp-worker` (P2, `esphome-local` scoping).
+- MCP verification → `mcp-worker` (P2, `esphome-local` scoping; `flash_lite` `[EFFORT: LOW]` for read-only verification / `flash` `[EFFORT: MEDIUM]` for write/pipeline).
